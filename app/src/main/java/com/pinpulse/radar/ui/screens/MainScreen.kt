@@ -118,6 +118,7 @@ fun MainScreen(
     val showSubscriptionDialog by viewModel.showSubscriptionDialog.collectAsState()
     val showUpgradePlanDialog by viewModel.showUpgradePlanDialog.collectAsState()
     val showPrivacyPolicyDialog by viewModel.showPrivacyPolicyDialog.collectAsState()
+    val relayStatus by viewModel.relayStatus.collectAsState()
 
     val prefs = remember { com.pinpulse.radar.data.AppPreferences(context) }
     var hasAcceptedPrivacy by remember { mutableStateOf(prefs.hasAcceptedPrivacyPolicy) }
@@ -411,6 +412,65 @@ fun MainScreen(
                 alert = activeAlert,
                 onDismiss = { viewModel.dismissAlert() }
             )
+
+            // Live Relay Disconnected Banner (only shown if disconnected for >6s so startup never flashes)
+            var showRelayOfflineBanner by remember { mutableStateOf(false) }
+            LaunchedEffect(relayStatus.state) {
+                if (relayStatus.state == "CONNECTED") {
+                    showRelayOfflineBanner = false
+                } else {
+                    kotlinx.coroutines.delay(6_000L)
+                    if (relayStatus.state != "CONNECTED") {
+                        showRelayOfflineBanner = true
+                    }
+                }
+            }
+            if (showRelayOfflineBanner && relayStatus.state != "CONNECTED") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 4.dp)
+                        .background(Color(0xFF3B1014), RoundedCornerShape(10.dp))
+                        .border(1.5.dp, DangerRed, RoundedCornerShape(10.dp))
+                        .clickable {
+                            viewModel.forceReconnectRelay()
+                            android.widget.Toast.makeText(context, "Reconnecting to live radar relay...", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (relayStatus.state == "CONNECTING") "📡 Reconnecting to Live Radar..." else "📡 Live Radar Relay Offline",
+                                color = Color(0xFFFCA5A5),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            Text(
+                                text = relayStatus.lastError.ifBlank { "Tap to reconnect and refresh live friends" },
+                                color = Color.White,
+                                fontSize = 10.sp
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .background(DangerRed, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = "Retry",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+                }
+            }
 
             // 1-Tap Native Turn On Location (GPS) Banner when Phone GPS Switch is OFF
             if (!isGpsSwitchOn) {

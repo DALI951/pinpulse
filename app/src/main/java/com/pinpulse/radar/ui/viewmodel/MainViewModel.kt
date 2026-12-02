@@ -15,6 +15,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
 import com.pinpulse.radar.data.AppPreferences
 import com.pinpulse.radar.data.RealtimeService
+import com.pinpulse.radar.data.RelayStatus
 import com.pinpulse.radar.model.AlertMessage
 import com.pinpulse.radar.model.FriendRequest
 import com.pinpulse.radar.model.Group
@@ -94,6 +95,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val selfMarkerMode: StateFlow<String> = prefs.selfMarkerModeFlow
     val nearbyMarkerMode: StateFlow<String> = prefs.nearbyMarkerModeFlow
     val registeredUsers: StateFlow<Map<String, User>> = realtime.registeredUsers
+    val relayStatus: StateFlow<RelayStatus> = realtime.relayStatus
 
     private val _currentFilter = MutableStateFlow<MapFilter>(MapFilter.General)
     val currentFilter: StateFlow<MapFilter> = _currentFilter.asStateFlow()
@@ -417,37 +419,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 savedUser
             }
-            realtime.connect(activeUser)
-            val accountTopic = "pinpulse/v1/accounts/${realtime.cleanEmail(activeUser.email)}/backup"
-            realtime.subscribe(accountTopic)
-            realtime.subscribe("pinpulse/v1/admin/users/${activeUser.id}")
+            val startupTopics = mutableListOf<String>()
+            startupTopics.add("pinpulse/v1/accounts/${realtime.cleanEmail(activeUser.email)}/backup")
+            startupTopics.add("pinpulse/v1/admin/users/${activeUser.id}")
             if (activeUser.friendCode.isNotBlank()) {
-                realtime.subscribe("pinpulse/v1/admin/users/${activeUser.friendCode.uppercase()}")
+                startupTopics.add("pinpulse/v1/admin/users/${activeUser.friendCode.uppercase()}")
             }
             if (activeUser.email.isNotBlank()) {
-                realtime.subscribe("pinpulse/v1/admin/users/${realtime.cleanEmail(activeUser.email)}")
+                startupTopics.add("pinpulse/v1/admin/users/${realtime.cleanEmail(activeUser.email)}")
             }
             // Resubscribe to existing groups
             prefs.loadGroups().forEach { g ->
-                realtime.subscribe("pinpulse/v1/groups/${g.code}/info")
-                realtime.subscribe("pinpulse/v1/groups/${g.code}/events")
-                subscribeToGroupMembers(g, activeUser.id)
+                startupTopics.add("pinpulse/v1/groups/${g.code}/info")
+                startupTopics.add("pinpulse/v1/groups/${g.code}/events")
+                g.memberIds.filterNot { it == activeUser.id }.forEach { mid ->
+                    startupTopics.add("pinpulse/v1/user/$mid/loc")
+                    startupTopics.add("pinpulse/v1/user/$mid/status")
+                    startupTopics.add("pinpulse/v1/registry/user/$mid")
+                }
             }
             // Resubscribe to existing friends
             prefs.loadFriends().forEach { f ->
-                realtime.subscribe("pinpulse/v1/user/${f.id}/loc")
-                realtime.subscribe("pinpulse/v1/user/${f.id}/status")
-                realtime.subscribe("pinpulse/v1/registry/user/${f.id}")
+                startupTopics.add("pinpulse/v1/user/${f.id}/loc")
+                startupTopics.add("pinpulse/v1/user/${f.id}/status")
+                startupTopics.add("pinpulse/v1/registry/user/${f.id}")
             }
+            // Register all desired topics BEFORE connecting so connect() subscribes everything in one clean chunked pass
+            realtime.subscribeBatch(startupTopics, qos = 1)
+            realtime.connect(activeUser)
             LocationTrackingService.start(app)
         }
     }
 
     private fun subscribeToGroupMembers(group: Group, myId: String) {
-        group.memberIds.filterNot { it == myId }.forEach { mid ->
-            realtime.subscribe("pinpulse/v1/user/$mid/loc")
-            realtime.subscribe("pinpulse/v1/user/$mid/status")
-            realtime.subscribe("pinpulse/v1/registry/user/$mid")
+        val topics = group.memberIds.filterNot { it == myId }.flatMap { mid ->
+            listOf(
+                "pinpulse/v1/user/$mid/loc",
+                "pinpulse/v1/user/$mid/status",
+                "pinpulse/v1/registry/user/$mid"
+            )
+        }
+        if (topics.isNotEmpty()) {
+            realtime.subscribeBatch(topics, qos = 1)
         }
     }
 
@@ -507,7 +520,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (index >= 0) {
             val existing = currentFriends[index]
             val hasNewCoords = packet.latitude != 0.0 || packet.longitude != 0.0
-            val resolvedId = if (existing.id.isBlank() || existing.id == existing.friendCode) packet.userId else existing.id
+            val resolvedId = packet.userId.ifBlank { existing.id }
+            val idChanged = resolvedId.isNotBlank() && resolvedId != existing.id
             val updated = existing.copy(
                 id = resolvedId,
                 displayName = packet.displayName.ifBlank { existing.displayName },
@@ -532,9 +546,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             currentFriends[index] = updated
             prefs.saveFriends(currentFriends)
+            if (idChanged) {
+                realtime.subscribeBatch(listOf(
+                    "pinpulse/v1/user/$resolvedId/loc",
+                    "pinpulse/v1/user/$resolvedId/status",
+                    "pinpulse/v1/registry/user/$resolvedId"
+                ))
+            }
 
             // If selected person is this user, update sheet
-            if (_selectedPerson.value?.id == packet.userId) {
+            if (_selectedPerson.value?.id == packet.userId || _selectedPerson.value?.id == existing.id) {
                 _selectedPerson.value = updated
             }
         }
@@ -831,10 +852,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val idx = currentFriends.indexOfFirst { it.id == regUser.id }
                         if (idx >= 0) {
                             val f = currentFriends[idx]
-                            val updated = regUser.copy(
-                                latitude = if (regUser.latitude != 0.0) regUser.latitude else f.latitude,
-                                longitude = if (regUser.longitude != 0.0) regUser.longitude else f.longitude,
-                                lastUpdated = if (regUser.lastUpdated > 0) regUser.lastUpdated else System.currentTimeMillis()
+                            val regIsNewer = regUser.lastUpdated > f.lastUpdated
+                            val updated = f.copy(
+                                displayName = regUser.displayName.ifBlank { f.displayName },
+                                email = regUser.email.ifBlank { f.email },
+                                friendCode = regUser.friendCode.ifBlank { f.friendCode },
+                                avatarBase64 = regUser.avatarBase64 ?: f.avatarBase64,
+                                latitude = if (regIsNewer && regUser.latitude != 0.0) regUser.latitude else f.latitude,
+                                longitude = if (regIsNewer && regUser.longitude != 0.0) regUser.longitude else f.longitude,
+                                lastUpdated = maxOf(f.lastUpdated, regUser.lastUpdated),
+                                subscriptionPlan = regUser.subscriptionPlan.ifBlank { f.subscriptionPlan },
+                                accountStatus = regUser.accountStatus.ifBlank { f.accountStatus },
+                                subscriptionExpiresAt = if (regUser.subscriptionExpiresAt > 0L) regUser.subscriptionExpiresAt else f.subscriptionExpiresAt
                             )
                             currentFriends[idx] = updated
                             prefs.saveFriends(currentFriends)
@@ -961,26 +990,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             groupsCount = prefs.loadGroups().size
         ).sanitize()
         prefs.saveCurrentUser(user)
-        realtime.connect(user)
 
-        // Subscribe to cloud account backup and admin governance channels for this user
-        val accountTopic = "pinpulse/v1/accounts/${realtime.cleanEmail(email)}/backup"
-        realtime.subscribe(accountTopic)
-        realtime.subscribe("pinpulse/v1/admin/users/$userId")
-        realtime.subscribe("pinpulse/v1/admin/users/${friendCode.uppercase()}")
-        realtime.subscribe("pinpulse/v1/admin/users/${realtime.cleanEmail(email)}")
-
-        // Resubscribe to existing groups and friends
+        // Batch-register cloud account backup, admin governance, group, and friend channels before connecting
+        val loginTopics = mutableListOf(
+            "pinpulse/v1/accounts/${realtime.cleanEmail(email)}/backup",
+            "pinpulse/v1/admin/users/$userId",
+            "pinpulse/v1/admin/users/${friendCode.uppercase()}",
+            "pinpulse/v1/admin/users/${realtime.cleanEmail(email)}"
+        )
         prefs.loadGroups().forEach { g ->
-            realtime.subscribe("pinpulse/v1/groups/${g.code}/info")
-            realtime.subscribe("pinpulse/v1/groups/${g.code}/events")
-            subscribeToGroupMembers(g, user.id)
+            loginTopics.add("pinpulse/v1/groups/${g.code}/info")
+            loginTopics.add("pinpulse/v1/groups/${g.code}/events")
+            g.memberIds.filterNot { it == user.id }.forEach { mid ->
+                loginTopics.add("pinpulse/v1/user/$mid/loc")
+                loginTopics.add("pinpulse/v1/user/$mid/status")
+                loginTopics.add("pinpulse/v1/registry/user/$mid")
+            }
         }
         prefs.loadFriends().forEach { f ->
-            realtime.subscribe("pinpulse/v1/user/${f.id}/loc")
-            realtime.subscribe("pinpulse/v1/user/${f.id}/status")
-            realtime.subscribe("pinpulse/v1/registry/user/${f.id}")
+            loginTopics.add("pinpulse/v1/user/${f.id}/loc")
+            loginTopics.add("pinpulse/v1/user/${f.id}/status")
+            loginTopics.add("pinpulse/v1/registry/user/${f.id}")
         }
+        realtime.subscribeBatch(loginTopics, qos = 1)
+        realtime.connect(user)
 
         // Only sync cloud backup if local store already has friends or groups;
         // on a clean reinstall, wait for the retained cloud backup to restore friends first!
@@ -2193,6 +2226,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setForegroundActive(active: Boolean) {
         isForegroundActive = active
         if (active) {
+            realtime.onAppResumed(currentUser.value ?: prefs.loadCurrentUser())
+            sendWatchPings()
+        }
+    }
+
+    fun forceReconnectRelay() {
+        val me = currentUser.value ?: prefs.loadCurrentUser() ?: return
+        realtime.forceReconnect(me)
+        viewModelScope.launch {
+            delay(1500L)
             sendWatchPings()
         }
     }

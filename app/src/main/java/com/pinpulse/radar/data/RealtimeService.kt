@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.SystemClock
 import android.util.Log
 import com.google.gson.Gson
 import com.pinpulse.radar.model.AlertMessage
@@ -12,15 +13,19 @@ import com.pinpulse.radar.model.FriendRequest
 import com.pinpulse.radar.model.Group
 import com.pinpulse.radar.model.LocationPacket
 import com.pinpulse.radar.model.User
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -31,6 +36,17 @@ import org.eclipse.paho.client.mqttv3.MqttConnectOptions
 import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class RelayStatus(
+    val state: String = "CONNECTING", // "CONNECTED", "CONNECTING", "DISCONNECTED"
+    val brokerUrl: String = "",
+    val lastError: String = "",
+    val lastConnectedAt: Long = 0L,
+    val lastPacketReceivedAt: Long = 0L,
+    val packetsReceived: Long = 0L,
+    val subscribedCount: Int = 0
+)
 
 class RealtimeService private constructor(private val context: Context) {
 
@@ -44,6 +60,9 @@ class RealtimeService private constructor(private val context: Context) {
             "ws://broker.emqx.io:8083/mqtt",
             "wss://broker.emqx.io:8084/mqtt"
         )
+        private const val PAHO_ACTION_TIMEOUT_MS = 6_000L
+        private const val SUBSCRIBE_CHUNK_SIZE = 12
+        private const val STALE_SOCKET_THRESHOLD_MS = 45_000L
         private const val PENDING_RING_TTL_MS = 45_000L
 
         @Volatile
@@ -59,6 +78,11 @@ class RealtimeService private constructor(private val context: Context) {
     private val gson = Gson()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectMutex = Mutex()
+    private val reconnectLoopLock = Any()
+    private val isConnecting = AtomicBoolean(false)
+
+    @Volatile
+    private var reconnectJob: Job? = null
 
     @Volatile
     private var client: MqttClient? = null
@@ -75,6 +99,21 @@ class RealtimeService private constructor(private val context: Context) {
 
     @Volatile
     private var connectedFriendCode: String = ""
+
+    @Volatile
+    private var lastConnectedRealtime: Long = 0L
+
+    @Volatile
+    private var lastMessageReceivedRealtime: Long = 0L
+
+    @Volatile
+    private var lastConnectFailedRealtime: Long = 0L
+
+    @Volatile
+    private var consecutiveFailures: Int = 0
+
+    private val _relayStatus = MutableStateFlow(RelayStatus())
+    val relayStatus: StateFlow<RelayStatus> = _relayStatus.asStateFlow()
 
     private val _locationUpdates = MutableSharedFlow<LocationPacket>(extraBufferCapacity = 64)
     val locationUpdates: SharedFlow<LocationPacket> = _locationUpdates.asSharedFlow()
@@ -130,7 +169,7 @@ class RealtimeService private constructor(private val context: Context) {
                     val user = currentUser ?: AppPreferences(context).loadCurrentUser()
                     if (user != null) {
                         Log.d(TAG, "Network available — ensuring MQTT connection is active")
-                        ensureConnected(user)
+                        ensureConnected(user, resetBackoff = true)
                     }
                 }
             })
@@ -143,9 +182,45 @@ class RealtimeService private constructor(private val context: Context) {
 
     fun connect(user: User) {
         currentUser = user
-        scope.launch {
-            connectMutex.withLock {
-                connectInternalLocked(user, forceResubscribe = true)
+        startOrKickReconnectLoop(user, forceResubscribe = true, forceResetClient = false, resetBackoff = true)
+    }
+
+    fun forceReconnect(user: User? = currentUser) {
+        val targetUser = user ?: currentUser ?: AppPreferences(context).loadCurrentUser() ?: return
+        currentUser = targetUser
+        Log.d(TAG, "Force-reconnecting MQTT relay for ${targetUser.id}")
+        startOrKickReconnectLoop(targetUser, forceResubscribe = true, forceResetClient = true, resetBackoff = true)
+    }
+
+    fun onAppResumed(user: User? = currentUser) {
+        val targetUser = user ?: currentUser ?: AppPreferences(context).loadCurrentUser() ?: return
+        currentUser = targetUser
+        val activeClient = client
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (activeClient?.isConnected != true) {
+            ensureConnected(targetUser, resetBackoff = true)
+            return
+        }
+        val sinceConnected = if (lastConnectedRealtime > 0L) nowElapsed - lastConnectedRealtime else 0L
+        val sinceLastMsg = if (lastMessageReceivedRealtime > 0L) nowElapsed - lastMessageReceivedRealtime else sinceConnected
+        val missingCore = synchronized(subscribedTopics) {
+            !subscribedTopics.contains("pinpulse/v1/network/live") ||
+                (targetUser.id.isNotBlank() && !subscribedTopics.contains("pinpulse/v1/ring/${targetUser.id}"))
+        }
+        if (sinceConnected > STALE_SOCKET_THRESHOLD_MS && sinceLastMsg > STALE_SOCKET_THRESHOLD_MS) {
+            Log.w(TAG, "App resumed with silent MQTT socket (${sinceLastMsg}ms since last packet) — refreshing connection")
+            forceReconnect(targetUser)
+        } else if (missingCore) {
+            startOrKickReconnectLoop(targetUser, forceResubscribe = true, forceResetClient = false, resetBackoff = true)
+        } else {
+            // Ensure any newly desired friend/group topics are subscribed on the active session
+            val missingDesired = synchronized(desiredTopics) {
+                synchronized(subscribedTopics) {
+                    desiredTopics.filterNot { subscribedTopics.contains(it) }
+                }
+            }
+            if (missingDesired.isNotEmpty()) {
+                subscribeBatch(missingDesired, qos = 1)
             }
         }
     }
@@ -154,12 +229,18 @@ class RealtimeService private constructor(private val context: Context) {
         currentUser = null
         connectedUserId = ""
         connectedFriendCode = ""
+        consecutiveFailures = 0
+        synchronized(reconnectLoopLock) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+        }
         synchronized(desiredTopics) {
             desiredTopics.clear()
         }
         synchronized(subscribedTopics) {
             subscribedTopics.clear()
         }
+        _relayStatus.value = RelayStatus(state = "DISCONNECTED", lastError = "Signed out")
         scope.launch {
             connectMutex.withLock {
                 closeStaleClientLocked()
@@ -167,7 +248,7 @@ class RealtimeService private constructor(private val context: Context) {
         }
     }
 
-    fun ensureConnected(user: User? = currentUser) {
+    fun ensureConnected(user: User? = currentUser, resetBackoff: Boolean = false) {
         val targetUser = user ?: currentUser ?: AppPreferences(context).loadCurrentUser() ?: return
         currentUser = targetUser
         val activeClient = client
@@ -176,59 +257,211 @@ class RealtimeService private constructor(private val context: Context) {
             connectedUserId != targetUser.id ||
             !connectedFriendCode.equals(targetUser.friendCode.trim(), ignoreCase = true)
         )
-        val hasCoreRingSub = isActiveConnected && synchronized(subscribedTopics) {
-            targetUser.id.isBlank() || subscribedTopics.contains("pinpulse/v1/ring/${targetUser.id}")
+        val hasCoreSubs = isActiveConnected && synchronized(subscribedTopics) {
+            subscribedTopics.contains("pinpulse/v1/network/live") &&
+                (targetUser.id.isBlank() || subscribedTopics.contains("pinpulse/v1/ring/${targetUser.id}"))
         }
-        if (isActiveConnected && !identityChanged && hasCoreRingSub) return
-        if (connectMutex.isLocked && !identityChanged) return
-        scope.launch {
-            connectMutex.withLock {
-                connectInternalLocked(targetUser, forceResubscribe = identityChanged || !hasCoreRingSub)
+        if (isActiveConnected && !identityChanged && hasCoreSubs) return
+        startOrKickReconnectLoop(
+            user = targetUser,
+            forceResubscribe = identityChanged || !hasCoreSubs,
+            forceResetClient = false,
+            resetBackoff = resetBackoff || identityChanged
+        )
+    }
+
+    private fun startOrKickReconnectLoop(
+        user: User,
+        forceResubscribe: Boolean,
+        forceResetClient: Boolean,
+        resetBackoff: Boolean
+    ) {
+        synchronized(reconnectLoopLock) {
+            val existingJob = reconnectJob
+            if (existingJob?.isActive == true) {
+                if (!resetBackoff && !forceResetClient && !forceResubscribe) {
+                    return
+                }
+                if (isConnecting.get() && !forceResetClient) {
+                    // Already actively dialing right now; avoid interrupting mid-handshake
+                    return
+                }
+                existingJob.cancel()
+            }
+            if (resetBackoff) {
+                consecutiveFailures = 0
+            }
+            reconnectJob = scope.launch {
+                var nextForceResub = forceResubscribe
+                var nextForceReset = forceResetClient
+                while (isActive) {
+                    val activeUser = currentUser ?: AppPreferences(context).loadCurrentUser() ?: break
+                    val ok = connectMutex.withLock {
+                        connectInternalLocked(
+                            user = activeUser,
+                            forceResubscribe = nextForceResub,
+                            forceResetClient = nextForceReset
+                        )
+                    }
+                    nextForceResub = false
+                    nextForceReset = false
+                    if (ok) {
+                        consecutiveFailures = 0
+                        break
+                    }
+                    consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(6)
+                    lastConnectFailedRealtime = SystemClock.elapsedRealtime()
+                    val backoffMs = (2_000L shl (consecutiveFailures - 1).coerceAtMost(3)).coerceAtMost(15_000L)
+                    Log.w(TAG, "MQTT reconnect attempt #$consecutiveFailures failed — retrying in ${backoffMs}ms")
+                    delay(backoffMs)
+                }
             }
         }
     }
 
-    private fun connectInternalLocked(user: User, forceResubscribe: Boolean): Boolean {
-        currentUser = user
-        val existing = client
-        if (existing?.isConnected == true) {
-            val identityChanged = connectedUserId != user.id ||
-                !connectedFriendCode.equals(user.friendCode.trim(), ignoreCase = true)
-            val missingCore = synchronized(subscribedTopics) {
-                user.id.isNotBlank() && !subscribedTopics.contains("pinpulse/v1/ring/${user.id}")
-            }
-            if (forceResubscribe || identityChanged || missingCore) {
-                connectedUserId = user.id
-                connectedFriendCode = user.friendCode.trim()
-                resubscribeUserChannelsLocked(existing, user)
-            }
-            return true
+    private fun handleBrokenSocket(brokenClient: MqttClient, reason: String) {
+        if (client !== brokenClient) return
+        Log.w(TAG, "Detected broken MQTT socket ($reason) — closing and scheduling reconnect")
+        synchronized(subscribedTopics) {
+            subscribedTopics.clear()
         }
-
-        closeStaleClientLocked()
-
-        for (brokerUrl in BROKER_URLS) {
-            try {
-                val suffix = java.util.UUID.randomUUID().toString().replace("-", "").take(6)
-                val clientId = "pinpulse_${user.id}_$suffix"
-                val newClient = MqttClient(brokerUrl, clientId, MemoryPersistence())
-                newClient.setCallback(createMqttCallback(user))
-
-                val options = buildConnectOptions(user, brokerUrl)
-                newClient.connect(options)
-                client = newClient
-                connectedUserId = user.id
-                connectedFriendCode = user.friendCode.trim()
-                Log.d(TAG, "MQTT Connected to EMQX endpoint: $brokerUrl")
-                resubscribeUserChannelsLocked(newClient, user)
-                return true
-            } catch (e: Exception) {
-                Log.w(TAG, "EMQX endpoint $brokerUrl connect failed (${e.message}), trying next transport...")
-                closeStaleClientLocked()
+        _relayStatus.value = _relayStatus.value.copy(
+            state = "DISCONNECTED",
+            lastError = reason.take(120),
+            subscribedCount = 0
+        )
+        scope.launch {
+            connectMutex.withLock {
+                if (client === brokenClient) {
+                    closeStaleClientLocked()
+                }
+            }
+            val activeUser = currentUser ?: AppPreferences(context).loadCurrentUser()
+            if (activeUser != null) {
+                startOrKickReconnectLoop(activeUser, forceResubscribe = true, forceResetClient = false, resetBackoff = false)
             }
         }
-        Log.e(TAG, "All EMQX transport endpoints failed to connect")
-        return false
+    }
+
+    private fun connectInternalLocked(
+        user: User,
+        forceResubscribe: Boolean,
+        forceResetClient: Boolean = false
+    ): Boolean {
+        isConnecting.set(true)
+        try {
+            currentUser = user
+            val existing = client
+            if (!forceResetClient && existing?.isConnected == true) {
+                val identityChanged = connectedUserId != user.id ||
+                    !connectedFriendCode.equals(user.friendCode.trim(), ignoreCase = true)
+                val missingCore = synchronized(subscribedTopics) {
+                    !subscribedTopics.contains("pinpulse/v1/network/live") ||
+                        (user.id.isNotBlank() && !subscribedTopics.contains("pinpulse/v1/ring/${user.id}"))
+                }
+                if (forceResubscribe || identityChanged || missingCore) {
+                    connectedUserId = user.id
+                    connectedFriendCode = user.friendCode.trim()
+                    val subOk = resubscribeUserChannelsLocked(existing, user)
+                    if (!subOk || !existing.isConnected) {
+                        Log.w(TAG, "Resubscribe failed on existing MQTT client — forcing clean reconnect")
+                        closeStaleClientLocked()
+                    } else {
+                        _relayStatus.value = _relayStatus.value.copy(
+                            state = "CONNECTED",
+                            brokerUrl = existing.serverURI ?: _relayStatus.value.brokerUrl,
+                            lastError = "",
+                            subscribedCount = synchronized(subscribedTopics) { subscribedTopics.size }
+                        )
+                        return true
+                    }
+                } else {
+                    _relayStatus.value = _relayStatus.value.copy(
+                        state = "CONNECTED",
+                        brokerUrl = existing.serverURI ?: _relayStatus.value.brokerUrl,
+                        lastError = "",
+                        subscribedCount = synchronized(subscribedTopics) { subscribedTopics.size }
+                    )
+                    return true
+                }
+            }
+
+            closeStaleClientLocked()
+            _relayStatus.value = _relayStatus.value.copy(state = "CONNECTING")
+
+            val attemptErrors = mutableListOf<String>()
+            for (brokerUrl in BROKER_URLS) {
+                var newClient: MqttClient? = null
+                try {
+                    val suffix = java.util.UUID.randomUUID().toString().replace("-", "").take(6)
+                    val clientId = "pinpulse_${user.id}_$suffix"
+                    newClient = MqttClient(brokerUrl, clientId, MemoryPersistence()).apply {
+                        // CRITICAL: Bound all Paho synchronous calls (connect/subscribe/publish) so a half-open
+                        // socket can NEVER deadlock connectMutex indefinitely!
+                        timeToWait = PAHO_ACTION_TIMEOUT_MS
+                    }
+                    newClient.setCallback(createMqttCallback(user, newClient))
+
+                    val options = buildConnectOptions(user, brokerUrl)
+                    newClient.connect(options)
+                    client = newClient
+                    connectedUserId = user.id
+                    connectedFriendCode = user.friendCode.trim()
+                    lastConnectedRealtime = SystemClock.elapsedRealtime()
+                    Log.d(TAG, "MQTT Connected to EMQX endpoint: $brokerUrl")
+
+                    val subOk = resubscribeUserChannelsLocked(newClient, user)
+                    if (!subOk || !newClient.isConnected) {
+                        throw IllegalStateException("Subscription failed on $brokerUrl")
+                    }
+
+                    val subCount = synchronized(subscribedTopics) { subscribedTopics.size }
+                    _relayStatus.value = _relayStatus.value.copy(
+                        state = "CONNECTED",
+                        brokerUrl = brokerUrl,
+                        lastError = "",
+                        lastConnectedAt = System.currentTimeMillis(),
+                        subscribedCount = subCount
+                    )
+                    return true
+                } catch (ce: CancellationException) {
+                    closeClientSilently(newClient)
+                    if (client === newClient) client = null
+                    throw ce
+                } catch (t: Throwable) {
+                    val shortUrl = brokerUrl.substringAfter("://")
+                    val errMsg = (t.message ?: t.javaClass.simpleName).take(60)
+                    attemptErrors.add("$shortUrl: $errMsg")
+                    Log.w(TAG, "EMQX endpoint $brokerUrl connect failed ($errMsg), trying next transport...")
+                    closeClientSilently(newClient)
+                    if (client === newClient) {
+                        closeStaleClientLocked()
+                    }
+                }
+            }
+
+            val summary = attemptErrors.lastOrNull() ?: "All EMQX endpoints unreachable"
+            Log.e(TAG, "All EMQX transport endpoints failed to connect: ${attemptErrors.joinToString(" | ")}")
+            _relayStatus.value = _relayStatus.value.copy(
+                state = "DISCONNECTED",
+                lastError = summary,
+                subscribedCount = 0
+            )
+            return false
+        } finally {
+            isConnecting.set(false)
+        }
+    }
+
+    private fun closeClientSilently(target: MqttClient?) {
+        if (target == null) return
+        try {
+            target.setCallback(null)
+            if (target.isConnected) {
+                target.disconnectForcibly(100, 100)
+            }
+            target.close(true)
+        } catch (_: Throwable) {}
     }
 
     private fun closeStaleClientLocked() {
@@ -237,15 +470,7 @@ class RealtimeService private constructor(private val context: Context) {
         synchronized(subscribedTopics) {
             subscribedTopics.clear()
         }
-        if (old != null) {
-            try {
-                old.setCallback(null)
-                if (old.isConnected) {
-                    old.disconnectForcibly(100, 100)
-                }
-                old.close(true)
-            } catch (_: Exception) {}
-        }
+        closeClientSilently(old)
     }
 
     private fun buildConnectOptions(user: User, brokerUrl: String): MqttConnectOptions {
@@ -261,46 +486,61 @@ class RealtimeService private constructor(private val context: Context) {
         }.toString()
 
         return MqttConnectOptions().apply {
-            // Disabled so Paho's internal timer never races closeStaleClientLocked() or wipes subscriptions
+            // Disabled so Paho's internal timer never races closeStaleClientLocked() or wipes subscriptions;
+            // reconnects are handled deterministically by our single coalesced reconnectJob loop.
             isAutomaticReconnect = false
             isCleanSession = true
-            connectionTimeout = 8
-            keepAliveInterval = 25
+            connectionTimeout = 6
+            keepAliveInterval = 20
             maxInflight = 100
             if (brokerUrl.startsWith("ssl://") || brokerUrl.startsWith("wss://")) {
                 try {
                     socketFactory = javax.net.ssl.SSLSocketFactory.getDefault()
-                } catch (_: Exception) {}
+                } catch (_: Throwable) {}
             }
             // LWT is non-retained so brief cellular handoffs never leave a permanent OFFLINE flag
             setWill("pinpulse/v1/user/${user.id}/status", lwtPayload.toByteArray(StandardCharsets.UTF_8), 1, false)
         }
     }
 
-    private fun createMqttCallback(user: User): MqttCallbackExtended {
+    private fun createMqttCallback(user: User, ownerClient: MqttClient): MqttCallbackExtended {
         return object : MqttCallbackExtended {
             override fun connectComplete(reconnect: Boolean, serverURI: String?) {
                 Log.d(TAG, "MQTT connectComplete to $serverURI (reconnect=$reconnect)")
             }
 
             override fun connectionLost(cause: Throwable?) {
-                Log.w(TAG, "MQTT Connection lost: ${cause?.message} — clearing subscriptions and scheduling reconnect")
+                if (client !== ownerClient) {
+                    Log.d(TAG, "Ignored connectionLost from retired MQTT client")
+                    return
+                }
+                val errMsg = cause?.message ?: "Connection lost"
+                Log.w(TAG, "MQTT Connection lost: $errMsg — clearing subscriptions and scheduling reconnect")
                 synchronized(subscribedTopics) {
                     subscribedTopics.clear()
                 }
-                scope.launch {
-                    kotlinx.coroutines.delay(2000L)
-                    val activeUser = currentUser ?: AppPreferences(context).loadCurrentUser() ?: user
-                    if (currentUser != null || AppPreferences(context).loadCurrentUser() != null) {
-                        ensureConnected(activeUser)
-                    }
+                _relayStatus.value = _relayStatus.value.copy(
+                    state = "DISCONNECTED",
+                    lastError = errMsg.take(120),
+                    subscribedCount = 0
+                )
+                val activeUser = currentUser ?: AppPreferences(context).loadCurrentUser() ?: user
+                if (currentUser != null || AppPreferences(context).loadCurrentUser() != null) {
+                    startOrKickReconnectLoop(activeUser, forceResubscribe = true, forceResetClient = false, resetBackoff = false)
                 }
             }
 
             override fun messageArrived(topic: String?, message: MqttMessage?) {
                 if (topic == null || message == null) return
+                lastMessageReceivedRealtime = SystemClock.elapsedRealtime()
+                val currentStatus = _relayStatus.value
+                _relayStatus.value = currentStatus.copy(
+                    state = if (ownerClient.isConnected) "CONNECTED" else currentStatus.state,
+                    lastPacketReceivedAt = System.currentTimeMillis(),
+                    packetsReceived = currentStatus.packetsReceived + 1L
+                )
                 val payload = String(message.payload, StandardCharsets.UTF_8)
-                handleIncomingMessage(topic, payload)
+                handleIncomingMessage(topic, payload, message.isRetained)
             }
 
             override fun deliveryComplete(token: IMqttDeliveryToken?) {}
@@ -312,18 +552,19 @@ class RealtimeService private constructor(private val context: Context) {
         val codeUpper = user.friendCode.trim().uppercase()
         val rawEmailLower = user.email.trim().lowercase()
 
+        // Highest-priority live radar & siren channels come FIRST
         val coreTopics = mutableListOf(
+            "pinpulse/v1/network/live",
+            "pinpulse/v1/ring/${user.id}",
+            "pinpulse/v1/ring_pending/${user.id}",
+            "pinpulse/v1/ring/broadcast",
             "pinpulse/v1/user/${user.id}/loc",
             "pinpulse/v1/user/${user.id}/status",
             "pinpulse/v1/direct/${user.id}",
             "pinpulse/v1/alerts/${user.id}",
             "pinpulse/v1/alerts/broadcast",
-            "pinpulse/v1/ring/${user.id}",
-            "pinpulse/v1/ring_pending/${user.id}",
-            "pinpulse/v1/ring/broadcast",
             "pinpulse/v1/invites/${user.id}",
             "pinpulse/v1/invites/broadcast",
-            "pinpulse/v1/network/live",
             "pinpulse/v1/watch/${user.id}",
             "pinpulse/v1/watch/all",
             "pinpulse/v1/admin/broadcast/force_update",
@@ -365,43 +606,74 @@ class RealtimeService private constructor(private val context: Context) {
     }
 
     private fun subscribeTopicsLocked(activeClient: MqttClient, topics: List<String>, qos: Int = 1): Boolean {
-        val clean = topics.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val clean = topics.map { it.trim() }.filter { it.isNotBlank() && !it.contains("\u0000") }.distinct()
         if (clean.isEmpty()) return true
-        return try {
+        if (!activeClient.isConnected) {
+            synchronized(subscribedTopics) { subscribedTopics.clear() }
+            return false
+        }
+
+        var subscribedAny = false
+        for (chunk in clean.chunked(SUBSCRIBE_CHUNK_SIZE)) {
             if (!activeClient.isConnected) {
                 synchronized(subscribedTopics) { subscribedTopics.clear() }
-                false
-            } else {
-                val qosArray = IntArray(clean.size) { qos }
-                activeClient.subscribe(clean.toTypedArray(), qosArray)
+                return false
+            }
+            try {
+                val qosArray = IntArray(chunk.size) { qos }
+                activeClient.subscribe(chunk.toTypedArray(), qosArray)
                 synchronized(subscribedTopics) {
-                    subscribedTopics.addAll(clean)
+                    subscribedTopics.addAll(chunk)
                 }
-                Log.d(TAG, "Subscribed to ${clean.size} topics successfully")
-                true
+                subscribedAny = true
+            } catch (t: Throwable) {
+                Log.w(TAG, "Chunk subscribe (${chunk.size} topics) failed (${t.message}) — falling back per-topic")
+                if (!activeClient.isConnected) {
+                    synchronized(subscribedTopics) { subscribedTopics.clear() }
+                    return false
+                }
+                for (single in chunk) {
+                    if (!activeClient.isConnected) {
+                        synchronized(subscribedTopics) { subscribedTopics.clear() }
+                        return false
+                    }
+                    try {
+                        activeClient.subscribe(single, qos)
+                        synchronized(subscribedTopics) {
+                            subscribedTopics.add(single)
+                        }
+                        subscribedAny = true
+                    } catch (se: Throwable) {
+                        Log.w(TAG, "Single topic subscribe failed for '$single': ${se.message}")
+                        synchronized(subscribedTopics) {
+                            subscribedTopics.remove(single)
+                        }
+                    }
+                }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Subscribe error (${clean.size} topics): ${e.message}")
-            synchronized(subscribedTopics) {
-                subscribedTopics.removeAll(clean.toSet())
-            }
-            false
         }
+        val totalSubs = synchronized(subscribedTopics) { subscribedTopics.size }
+        _relayStatus.value = _relayStatus.value.copy(subscribedCount = totalSubs)
+        Log.d(TAG, "Subscribed chunked batch (${clean.size} requested, $totalSubs total active)")
+        return subscribedAny && activeClient.isConnected
     }
 
-    private fun resubscribeUserChannelsLocked(activeClient: MqttClient, user: User) {
+    private fun resubscribeUserChannelsLocked(activeClient: MqttClient, user: User): Boolean {
         val allTopics = mutableListOf<String>()
         allTopics.addAll(buildCoreUserTopics(user))
         synchronized(desiredTopics) {
             allTopics.addAll(desiredTopics)
         }
         val ok = subscribeTopicsLocked(activeClient, allTopics.distinct(), qos = 1)
-        if (!ok) {
+        val hasLive = synchronized(subscribedTopics) { subscribedTopics.contains("pinpulse/v1/network/live") }
+        if (!ok || !hasLive) {
             synchronized(subscribedTopics) {
                 subscribedTopics.clear()
             }
+            return false
         }
         publishUserRegistry(user)
+        return true
     }
 
     fun publishUserRegistry(user: User) {
@@ -439,16 +711,29 @@ class RealtimeService private constructor(private val context: Context) {
         synchronized(desiredTopics) {
             desiredTopics.addAll(clean)
         }
+        val active = client
+        if (active?.isConnected != true) {
+            // Do NOT queue redundant reconnect attempts on connectMutex; once connected,
+            // resubscribeUserChannelsLocked() subscribes every topic in desiredTopics!
+            ensureConnected()
+            return
+        }
+        val missing = synchronized(subscribedTopics) {
+            clean.filterNot { subscribedTopics.contains(it) }
+        }
+        if (missing.isEmpty()) return
         scope.launch {
             connectMutex.withLock {
                 val c = client
                 if (c?.isConnected == true) {
-                    subscribeTopicsLocked(c, clean, qos)
-                } else {
-                    val u = currentUser ?: AppPreferences(context).loadCurrentUser()
-                    if (u != null) {
-                        connectInternalLocked(u, forceResubscribe = false)
+                    val stillMissing = synchronized(subscribedTopics) {
+                        missing.filterNot { subscribedTopics.contains(it) }
                     }
+                    if (stillMissing.isNotEmpty()) {
+                        subscribeTopicsLocked(c, stillMissing, qos)
+                    }
+                } else {
+                    ensureConnected()
                 }
             }
         }
@@ -457,25 +742,7 @@ class RealtimeService private constructor(private val context: Context) {
     fun subscribe(topic: String) {
         val clean = topic.trim()
         if (clean.isBlank()) return
-        synchronized(desiredTopics) {
-            desiredTopics.add(clean)
-        }
-        scope.launch {
-            connectMutex.withLock {
-                val c = client
-                if (c?.isConnected == true) {
-                    val already = synchronized(subscribedTopics) { subscribedTopics.contains(clean) }
-                    if (!already) {
-                        subscribeTopicsLocked(c, listOf(clean), qos = 1)
-                    }
-                } else {
-                    val u = currentUser ?: AppPreferences(context).loadCurrentUser()
-                    if (u != null) {
-                        connectInternalLocked(u, forceResubscribe = false)
-                    }
-                }
-            }
-        }
+        subscribeBatch(listOf(clean), qos = 1)
     }
 
     fun unsubscribe(topic: String) {
@@ -493,25 +760,26 @@ class RealtimeService private constructor(private val context: Context) {
                     if (client?.isConnected == true) {
                         client?.unsubscribe(clean)
                     }
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     Log.e(TAG, "Unsubscribe error: ${e.message}")
                 }
             }
         }
     }
 
-    private suspend fun ensureConnectedForPublish(): MqttClient? {
+    private suspend fun ensureConnectedForPublish(waitForConnectMs: Long = 8_000L): MqttClient? {
         client?.takeIf { it.isConnected }?.let { return it }
-        return connectMutex.withLock {
-            client?.takeIf { it.isConnected } ?: run {
-                val u = currentUser ?: AppPreferences(context).loadCurrentUser()
-                if (u != null && connectInternalLocked(u, forceResubscribe = false)) {
-                    client?.takeIf { it.isConnected }
-                } else {
-                    null
-                }
-            }
+        val u = currentUser ?: AppPreferences(context).loadCurrentUser() ?: return null
+        ensureConnected(u, resetBackoff = false)
+        if (waitForConnectMs <= 0L) {
+            return client?.takeIf { it.isConnected }
         }
+        val deadline = SystemClock.elapsedRealtime() + waitForConnectMs
+        while (SystemClock.elapsedRealtime() < deadline) {
+            client?.takeIf { it.isConnected }?.let { return it }
+            delay(250L)
+        }
+        return client?.takeIf { it.isConnected }
     }
 
     private fun publishDirectOnClient(
@@ -529,15 +797,25 @@ class RealtimeService private constructor(private val context: Context) {
             }
             activeClient.publish(topic, message)
             true
-        } catch (e: Exception) {
-            Log.e(TAG, "Publish error to $topic: ${e.message}")
+        } catch (t: Throwable) {
+            Log.e(TAG, "Publish error to $topic: ${t.message}")
+            if (!activeClient.isConnected || t.message?.contains("not connected", ignoreCase = true) == true ||
+                t.message?.contains("timed out", ignoreCase = true) == true
+            ) {
+                handleBrokenSocket(activeClient, "Publish error: ${t.message ?: t.javaClass.simpleName}")
+            }
             false
         }
     }
 
     fun publish(topic: String, payload: String, retained: Boolean = false, qosLevel: Int = 0) {
         scope.launch {
-            val activeClient = ensureConnectedForPublish() ?: return@launch
+            val activeClient = client?.takeIf { it.isConnected } ?: run {
+                // Only wait for reconnect on QoS 1 / retained critical publishes;
+                // QoS 0 streaming heartbeats & watch pings kick reconnect without piling up coroutines.
+                val waitMs = if (qosLevel > 0 || retained) 8_000L else 0L
+                ensureConnectedForPublish(waitForConnectMs = waitMs)
+            } ?: return@launch
             publishDirectOnClient(activeClient, topic, payload, retained, qosLevel)
         }
     }
@@ -923,7 +1201,7 @@ class RealtimeService private constructor(private val context: Context) {
         }
     }
 
-    private fun handleIncomingMessage(topic: String, payload: String) {
+    private fun handleIncomingMessage(topic: String, payload: String, isRetained: Boolean = false) {
         scope.launch {
             try {
                 when {
@@ -936,8 +1214,19 @@ class RealtimeService private constructor(private val context: Context) {
                         handleIncomingRingOrStop(topic, payload)
                     }
                     topic.contains("/loc") || topic.contains("/network/live") || (topic.contains("/direct/") && payload.contains("latitude")) -> {
-                        val packet = gson.fromJson(payload, LocationPacket::class.java)?.sanitize()
-                        if (packet != null && packet.userId.isNotBlank()) {
+                        val rawPacket = gson.fromJson(payload, LocationPacket::class.java)?.sanitize()
+                        if (rawPacket != null && rawPacket.userId.isNotBlank()) {
+                            val nowLocal = System.currentTimeMillis()
+                            // Live (non-retained) packets are arriving in real time right now — stamp local receipt
+                            // time so clock skew between sender and receiver phones can NEVER show a live friend offline!
+                            val effectiveTs = if (!isRetained || topic.contains("/network/live")) {
+                                nowLocal
+                            } else if (rawPacket.timestamp > 0L) {
+                                rawPacket.timestamp.coerceAtMost(nowLocal)
+                            } else {
+                                nowLocal
+                            }
+                            val packet = rawPacket.copy(timestamp = effectiveTs)
                             _locationUpdates.emit(packet)
                             val u = User(
                                 id = packet.userId,
@@ -953,7 +1242,7 @@ class RealtimeService private constructor(private val context: Context) {
                                 isCharging = packet.isCharging,
                                 isSharingLocation = packet.isSharingLocation,
                                 isGpsEnabled = packet.isGpsEnabled,
-                                lastUpdated = packet.timestamp,
+                                lastUpdated = effectiveTs,
                                 subscriptionPlan = packet.subscriptionPlan,
                                 accountStatus = packet.accountStatus,
                                 subscriptionExpiresAt = packet.subscriptionExpiresAt,
@@ -1243,12 +1532,18 @@ class RealtimeService private constructor(private val context: Context) {
                             ).sanitize()
                             currentF.add(newF)
                             prefs.saveFriends(currentF)
-                            subscribe("pinpulse/v1/user/$fid/loc")
-                            subscribe("pinpulse/v1/user/$fid/status")
+                            subscribeBatch(listOf(
+                                "pinpulse/v1/user/$fid/loc",
+                                "pinpulse/v1/user/$fid/status",
+                                "pinpulse/v1/registry/user/$fid"
+                            ))
                             publishFriendsList(me, currentF)
                             Log.d(TAG, "Master Admin successfully force-added friend: $fName ($fid)")
                         }
                     }
+                }
+                if (!obj.has("subscriptionPlan") && !obj.has("accountStatus") && !obj.has("maxFriends")) {
+                    return
                 }
             }
 

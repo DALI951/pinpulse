@@ -914,6 +914,68 @@ fun SettingsDialog(
                             Text("Sign Out", color = DangerRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // LIVE RELAY CONNECTION STATUS & 1-TAP RECONNECT
+                    val relayStatus by viewModel.relayStatus.collectAsState()
+                    val isRelayConnected = relayStatus.state == "CONNECTED"
+                    val isRelayConnecting = relayStatus.state == "CONNECTING"
+                    val relayColor = when {
+                        isRelayConnected -> PulseGreen
+                        isRelayConnecting -> Color(0xFFF59E0B)
+                        else -> DangerRed
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF131D2E))
+                            .border(1.dp, relayColor.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = when {
+                                    isRelayConnected -> "● Live Radar Relay Connected"
+                                    isRelayConnecting -> "● Connecting to Radar Relay..."
+                                    else -> "○ Live Radar Relay Offline"
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = relayColor
+                            )
+                            val detailText = when {
+                                isRelayConnected -> {
+                                    val endpoint = relayStatus.brokerUrl.substringAfter("://").ifBlank { "broker.emqx.io" }
+                                    "$endpoint • ${relayStatus.packetsReceived} live pkts • ${relayStatus.subscribedCount} ch"
+                                }
+                                relayStatus.lastError.isNotBlank() -> relayStatus.lastError
+                                else -> "Tap Reconnect to establish live stream"
+                            }
+                            Text(
+                                text = detailText,
+                                fontSize = 10.sp,
+                                color = TextMuted
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = {
+                                viewModel.forceReconnectRelay()
+                                Toast.makeText(context, "Reconnecting to live radar...", Toast.LENGTH_SHORT).show()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Reconnect", tint = relayColor, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Reconnect", fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
 

@@ -472,6 +472,7 @@ class LocationTrackingService : Service() {
     fun pokeFromExternalTrigger() {
         ensureWakeAndWifiLocks()
         scheduleWatchdogAlarm(this, 60_000L)
+        realtimeService.ensureConnected()
         if (!isListenersRegistered && hasLocationPermission(this)) {
             requestLocationUpdates()
         }
