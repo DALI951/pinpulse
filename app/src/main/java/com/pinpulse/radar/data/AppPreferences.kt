@@ -442,6 +442,14 @@ class AppPreferences(context: Context) {
         prefs.edit().putString("clap_to_ring_sensitivity", clean).apply()
     }
 
+    fun getClapRequiredCount(): Int {
+        return prefs.getInt("clap_to_ring_count", 2).coerceIn(2, 3)
+    }
+
+    fun setClapRequiredCount(count: Int) {
+        prefs.edit().putInt("clap_to_ring_count", count.coerceIn(2, 3)).apply()
+    }
+
     companion object {
         const val CLAP_TO_RING_EMAIL = "ayoubadala9@gmail.com"
 

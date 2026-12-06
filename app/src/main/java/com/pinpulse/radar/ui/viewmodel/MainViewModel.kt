@@ -14,6 +14,7 @@ import com.google.gson.Gson
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
 import com.pinpulse.radar.data.AppPreferences
+import com.pinpulse.radar.data.FirestoreAccountRepository
 import com.pinpulse.radar.data.RealtimeService
 import com.pinpulse.radar.data.RelayStatus
 import com.pinpulse.radar.model.AlertMessage
@@ -69,6 +70,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = AppPreferences(application)
     private val realtime = RealtimeService.getInstance(application)
     private val gson = Gson()
+
+    @Volatile
+    private var initialCloudRestoreCompleted: Boolean =
+        prefs.loadFriends().isNotEmpty() || prefs.loadGroups().isNotEmpty()
 
     private val _hasCompletedSetup = MutableStateFlow(prefs.hasCompletedSetup)
     val hasCompletedSetup: StateFlow<Boolean> = _hasCompletedSetup.asStateFlow()
@@ -421,6 +426,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val startupTopics = mutableListOf<String>()
             startupTopics.add("pinpulse/v1/accounts/${realtime.cleanEmail(activeUser.email)}/backup")
+            startupTopics.add("pinpulse/v1/registry/friends/${activeUser.id}")
             startupTopics.add("pinpulse/v1/admin/users/${activeUser.id}")
             if (activeUser.friendCode.isNotBlank()) {
                 startupTopics.add("pinpulse/v1/admin/users/${activeUser.friendCode.uppercase()}")
@@ -447,6 +453,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // Register all desired topics BEFORE connecting so connect() subscribes everything in one clean chunked pass
             realtime.subscribeBatch(startupTopics, qos = 1)
             realtime.connect(activeUser)
+            if (activeUser.email.isNotBlank()) {
+                restoreFromFirestore(activeUser.email)
+            }
             LocationTrackingService.start(app)
         }
     }
@@ -599,114 +608,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleRawMessage(topic: String, payload: String) {
         try {
             if (topic.contains("/accounts/") && topic.endsWith("/backup")) {
-                // Cloud Account Restore from retained backup!
-                val jsonMap = gson.fromJson(payload, Map::class.java)
+                // Cloud Account Restore from retained MQTT backup (fallback/complement to Firestore)
+                val jsonMap = gson.fromJson(payload, Map::class.java) ?: return
                 val userJson = gson.toJson(jsonMap["user"])
                 val restoredUser = gson.fromJson(userJson, User::class.java)?.sanitize()
-                if (restoredUser != null && restoredUser.id.isNotBlank()) {
-                    val current = prefs.loadCurrentUser()
-                    val identityChanged = current == null ||
-                        current.id != restoredUser.id ||
-                        !current.friendCode.equals(restoredUser.friendCode, ignoreCase = true)
-                    val mergedUser = (current ?: restoredUser).copy(
-                        id = restoredUser.id,
-                        friendCode = restoredUser.friendCode,
-                        displayName = if (current?.displayName?.isNotBlank() == true) current.displayName else restoredUser.displayName,
-                        avatarBase64 = current?.avatarBase64 ?: restoredUser.avatarBase64,
-                        isSharingLocation = true
-                    ).sanitize()
-                    prefs.saveCurrentUser(mergedUser)
-                    if (identityChanged) {
-                        realtime.connect(mergedUser)
-                        realtime.subscribe("pinpulse/v1/admin/users/${mergedUser.id}")
-                        if (mergedUser.friendCode.isNotBlank()) {
-                            realtime.subscribe("pinpulse/v1/admin/users/${mergedUser.friendCode.uppercase()}")
-                        }
-                    }
-                }
 
-                // Restore VIP Stealth & Ring Allow-List / Block-List settings when present in backup
-                val effectiveEmail = (prefs.loadCurrentUser()?.email ?: restoredUser?.email ?: "").trim().lowercase()
-                if (effectiveEmail == "minod9349@gmail.com") {
-                    (jsonMap["stealth_global_mode"] as? String)?.let { prefs.setStealthGlobalMode(it) }
-                    (jsonMap["stealth_frozen_lat"] as? Number)?.let { prefs.setFrozenLatitude(it.toDouble()) }
-                    (jsonMap["stealth_frozen_lng"] as? Number)?.let { prefs.setFrozenLongitude(it.toDouble()) }
-                    (jsonMap["stealth_delay_minutes"] as? Number)?.let { prefs.setStealthDelayMinutes(it.toInt()) }
-                    (jsonMap["ring_policy"] as? String)?.let { prefs.setRingPolicy(it) }
-                    (jsonMap["ring_allowed_ids"] as? List<*>)?.let { list ->
-                        val cleanAllowed = list.mapNotNull { it?.toString()?.trim()?.lowercase() }.filter { it.isNotBlank() }.toSet()
-                        prefs.setRingAllowedUserIds(cleanAllowed)
-                    }
-                    (jsonMap["ring_blocked_ids"] as? List<*>)?.let { list ->
-                        val cleanBlocked = list.mapNotNull { it?.toString()?.trim()?.lowercase() }.filter { it.isNotBlank() }.toSet()
-                        prefs.setRingBlockedUserIds(cleanBlocked)
-                    }
-                    (jsonMap["stealth_rules"] as? Map<*, *>)?.forEach { (k, v) ->
-                        val uid = k?.toString()?.trim().orEmpty()
-                        if (uid.isNotBlank() && v != null) {
-                            try {
-                                val ruleJson = gson.toJson(v)
-                                val rule = gson.fromJson(ruleJson, com.pinpulse.radar.model.StealthRule::class.java)
-                                if (rule != null) {
-                                    prefs.setPersonStealthRule(uid, rule)
-                                }
-                            } catch (_: Exception) {}
-                        }
-                    }
-                }
-
-                val maxF = (prefs.loadCurrentUser()?.maxFriends ?: 1).coerceAtLeast(0)
-                val maxG = (prefs.loadCurrentUser()?.maxGroups ?: 0).coerceAtLeast(0)
-
-                // Restore friends list (strictly capped to maxFriends!)
                 val friendsListType = object : com.google.gson.reflect.TypeToken<List<User>>() {}.type
                 val friendsJson = gson.toJson(jsonMap["friends"])
-                val restoredFriends = gson.fromJson<List<User>>(friendsJson, friendsListType)?.mapNotNull { it?.sanitize() }
-                if (!restoredFriends.isNullOrEmpty()) {
-                    val currentFriends = prefs.loadFriends().toMutableList()
-                    restoredFriends.forEach { rf ->
-                        if (rf.id.isNotBlank() && currentFriends.none { it.id == rf.id } && currentFriends.size < maxF) {
-                            currentFriends.add(rf.copy(isSharingLocation = true))
-                        }
-                    }
-                    val cappedFriends = currentFriends.take(maxF)
-                    prefs.saveFriends(cappedFriends)
-                    cappedFriends.forEach { f ->
-                        realtime.subscribe("pinpulse/v1/user/${f.id}/loc")
-                        realtime.subscribe("pinpulse/v1/user/${f.id}/status")
-                        realtime.subscribe("pinpulse/v1/registry/user/${f.id}")
-                    }
-                }
+                val restoredFriends = gson.fromJson<List<User>>(friendsJson, friendsListType)
+                    ?.mapNotNull { it?.sanitize() }
+                    ?: emptyList()
 
-                // Restore groups list (strictly capped to maxGroups!)
                 val groupsListType = object : com.google.gson.reflect.TypeToken<List<Group>>() {}.type
                 val groupsJson = gson.toJson(jsonMap["groups"])
-                val restoredGroups = gson.fromJson<List<Group>>(groupsJson, groupsListType)?.mapNotNull { it?.sanitize() }
-                if (!restoredGroups.isNullOrEmpty() && maxG > 0) {
-                    val currentGroups = prefs.loadGroups().toMutableList()
-                    val myId = prefs.loadCurrentUser()?.id ?: ""
-                    restoredGroups.forEach { rg ->
-                        if (rg.id.isNotBlank() && currentGroups.none { it.id == rg.id || it.code.equals(rg.code, ignoreCase = true) } && currentGroups.size < maxG) {
-                            currentGroups.add(rg)
-                        }
-                    }
-                    val cappedGroups = currentGroups.take(maxG)
-                    prefs.saveGroups(cappedGroups)
-                    cappedGroups.forEach { g ->
-                        realtime.subscribe("pinpulse/v1/groups/${g.code}/info")
-                        realtime.subscribe("pinpulse/v1/groups/${g.code}/events")
-                        subscribeToGroupMembers(g, myId)
-                    }
+                val restoredGroups = gson.fromJson<List<Group>>(groupsJson, groupsListType)
+                    ?.mapNotNull { it?.sanitize() }
+                    ?: emptyList()
+
+                @Suppress("UNCHECKED_CAST")
+                val vipMap = (jsonMap as? Map<String, Any?>)?.takeIf {
+                    it.containsKey("stealth_global_mode") || it.containsKey("ring_policy") || it.containsKey("stealth_rules")
                 }
-                enforcePlanQuotasAndTrimExcess()
-                Log.d("MainViewModel", "Account restored from cloud backup for: ${restoredUser?.email}")
+                @Suppress("UNCHECKED_CAST")
+                val clapMap = jsonMap["clap_settings"] as? Map<String, Any?>
+
+                val shouldMarkRestored = restoredFriends.isNotEmpty() || restoredGroups.isNotEmpty() ||
+                    (restoredUser != null && !restoredUser.subscriptionPlan.equals("DEMO", ignoreCase = true))
+                mergeRestoredAccountSnapshot(
+                    restoredUser = restoredUser,
+                    restoredFriends = restoredFriends,
+                    restoredGroups = restoredGroups,
+                    vipStealth = vipMap,
+                    clapSettings = clapMap,
+                    fromAuthoritativeFirestore = false
+                )
+                if (shouldMarkRestored) {
+                    initialCloudRestoreCompleted = true
+                }
+                Log.d("MainViewModel", "Account restored from MQTT backup for: ${restoredUser?.email} (friends=${restoredFriends.size})")
+            } else if (topic.contains("/registry/friends/")) {
+                // Secondary MQTT recovery from retained friends registry snapshot for our own account
+                val me = prefs.loadCurrentUser() ?: return
+                val key = topic.substringAfterLast("/").trim()
+                if (key != me.id && !key.equals(me.friendCode.trim(), ignoreCase = true)) return
+                val jsonMap = gson.fromJson(payload, Map::class.java) ?: return
+                val friendsListType = object : com.google.gson.reflect.TypeToken<List<User>>() {}.type
+                val friendsJson = gson.toJson(jsonMap["friends"])
+                val regFriends = gson.fromJson<List<User>>(friendsJson, friendsListType)
+                    ?.mapNotNull { it?.sanitize() }
+                    ?.filter { it.id.isNotBlank() && it.id != me.id }
+                    ?: emptyList()
+                if (regFriends.isNotEmpty()) {
+                    mergeRestoredAccountSnapshot(
+                        restoredUser = null,
+                        restoredFriends = regFriends,
+                        restoredGroups = emptyList(),
+                        fromAuthoritativeFirestore = false
+                    )
+                    initialCloudRestoreCompleted = true
+                    Log.d("MainViewModel", "Recovered ${regFriends.size} friend(s) from retained registry/friends")
+                }
             } else if (payload.contains("\"type\":\"UNFRIEND\"")) {
                 // Mutual friend removal: remove this friend on our side too!
                 val jsonMap = gson.fromJson(payload, Map::class.java)
                 val unfriendId = jsonMap["fromUserId"] as? String
                 if (!unfriendId.isNullOrEmpty()) {
                     prefs.removeFriend(unfriendId)
-                    syncCloudBackup()
+                    syncCloudBackup(explicitEmptyFriends = initialCloudRestoreCompleted && prefs.loadFriends().isEmpty())
                     if (_selectedPerson.value?.id == unfriendId) {
                         _selectedPerson.value = null
                     }
@@ -913,17 +881,265 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Authentication & Profile ---
 
+    private fun planRank(plan: String?): Int = when (plan?.trim()?.uppercase()) {
+        "CUSTOM" -> 4
+        "BUSINESS" -> 3
+        "FAMILY" -> 2
+        else -> 1
+    }
+
+    private fun mergeRestoredAccountSnapshot(
+        restoredUser: User?,
+        restoredFriends: List<User>,
+        restoredGroups: List<Group>,
+        vipStealth: Map<String, Any?>? = null,
+        clapSettings: Map<String, Any?>? = null,
+        fromAuthoritativeFirestore: Boolean
+    ) {
+        val current = prefs.loadCurrentUser()?.sanitize()
+        val myId = restoredUser?.id?.takeIf { it.isNotBlank() } ?: current?.id.orEmpty()
+        if (myId.isBlank()) return
+
+        // 1. Merge friends FIRST (by id) without dropping saved friends on reinstall
+        val existingFriends = prefs.loadFriends().map { it.sanitize() }
+        val mergedFriendsMap = LinkedHashMap<String, User>()
+        existingFriends.forEach { ef ->
+            if (ef.id.isNotBlank() && ef.id != myId) {
+                mergedFriendsMap[ef.id] = ef
+            }
+        }
+        var friendsAddedOrUpdated = false
+        restoredFriends.forEach { rf ->
+            val clean = rf.sanitize()
+            if (clean.id.isBlank() || clean.id == myId) return@forEach
+            val prev = mergedFriendsMap[clean.id]
+            if (prev == null) {
+                mergedFriendsMap[clean.id] = clean.copy(isSharingLocation = true)
+                friendsAddedOrUpdated = true
+            } else {
+                val mergedFriend = prev.copy(
+                    email = prev.email.ifBlank { clean.email },
+                    displayName = if (prev.displayName.isNotBlank() && prev.displayName != "Friend" && prev.displayName != "User") prev.displayName else clean.displayName,
+                    friendCode = clean.friendCode.ifBlank { prev.friendCode },
+                    avatarBase64 = prev.avatarBase64 ?: clean.avatarBase64,
+                    isSharingLocation = true
+                ).sanitize()
+                if (mergedFriend != prev) {
+                    mergedFriendsMap[clean.id] = mergedFriend
+                    friendsAddedOrUpdated = true
+                }
+            }
+        }
+        val finalFriends = mergedFriendsMap.values.toList()
+
+        // 2. Merge groups (by id or uppercase code)
+        val existingGroups = prefs.loadGroups().map { it.sanitize() }
+        val mergedGroups = existingGroups.toMutableList()
+        var groupsAdded = false
+        restoredGroups.forEach { rg ->
+            val clean = rg.sanitize()
+            if (clean.id.isBlank() && clean.code.isBlank()) return@forEach
+            if (mergedGroups.none { it.id == clean.id || (clean.code.isNotBlank() && it.code.equals(clean.code, ignoreCase = true)) }) {
+                mergedGroups.add(clean)
+                groupsAdded = true
+            }
+        }
+
+        // 3. Merge User identity + FULL subscription plan/quota BEFORE saving (prevents reinstall DEMO=1 wipe!)
+        val baseUser = current ?: restoredUser ?: return
+        val identityChanged = restoredUser != null && (
+            current == null ||
+                current.id != restoredUser.id ||
+                (restoredUser.friendCode.isNotBlank() && !current.friendCode.equals(restoredUser.friendCode, ignoreCase = true))
+            )
+
+        val useRestoredPlan = restoredUser != null && (
+            current == null ||
+                (planRank(restoredUser.subscriptionPlan) > planRank(current.subscriptionPlan)) ||
+                (restoredUser.maxFriends > current.maxFriends) ||
+                (fromAuthoritativeFirestore && existingFriends.isEmpty() && current.subscriptionPlan.equals("DEMO", ignoreCase = true))
+            )
+
+        val resolvedPlan = if (useRestoredPlan && restoredUser != null) restoredUser.subscriptionPlan else baseUser.subscriptionPlan
+        val resolvedStatus = if (restoredUser != null && fromAuthoritativeFirestore && current?.subscriptionPlan.equals("DEMO", ignoreCase = true)) {
+            restoredUser.accountStatus
+        } else {
+            baseUser.accountStatus
+        }
+        val resolvedMaxFriends = maxOf(
+            if (useRestoredPlan && restoredUser != null) restoredUser.maxFriends else baseUser.maxFriends,
+            finalFriends.size
+        )
+        val resolvedMaxGroups = maxOf(
+            if (useRestoredPlan && restoredUser != null) restoredUser.maxGroups else baseUser.maxGroups,
+            mergedGroups.size
+        )
+        val resolvedExpiresAt = if (useRestoredPlan && restoredUser != null) {
+            maxOf(restoredUser.effectiveExpiresAt, baseUser.effectiveExpiresAt)
+        } else {
+            baseUser.effectiveExpiresAt
+        }
+        val resolvedStartAt = if (restoredUser != null && restoredUser.subscriptionStartAt > 1_000_000_000_000L) {
+            minOf(restoredUser.subscriptionStartAt, baseUser.subscriptionStartAt.takeIf { it > 1_000_000_000_000L } ?: restoredUser.subscriptionStartAt)
+        } else {
+            baseUser.subscriptionStartAt
+        }
+        val resolvedRateLimit = if (useRestoredPlan && restoredUser != null) restoredUser.rateLimitSec else baseUser.rateLimitSec
+        val resolvedMonthlyRate = if (useRestoredPlan && restoredUser != null) restoredUser.monthlyRateUsd else baseUser.monthlyRateUsd
+
+        val mergedUser = baseUser.copy(
+            id = myId,
+            friendCode = restoredUser?.friendCode?.takeIf { it.isNotBlank() } ?: baseUser.friendCode,
+            displayName = baseUser.displayName.takeIf { it.isNotBlank() && it != "User" }
+                ?: restoredUser?.displayName?.takeIf { it.isNotBlank() }
+                ?: baseUser.displayName,
+            avatarBase64 = baseUser.avatarBase64 ?: restoredUser?.avatarBase64,
+            statusMessage = baseUser.statusMessage ?: restoredUser?.statusMessage,
+            isSharingLocation = true,
+            subscriptionPlan = resolvedPlan,
+            accountStatus = resolvedStatus,
+            subscriptionStartAt = resolvedStartAt,
+            subscriptionExpiresAt = resolvedExpiresAt,
+            maxFriends = resolvedMaxFriends,
+            maxGroups = resolvedMaxGroups,
+            rateLimitSec = resolvedRateLimit,
+            monthlyRateUsd = resolvedMonthlyRate,
+            friendsCount = finalFriends.size,
+            groupsCount = mergedGroups.size
+        ).sanitize()
+
+        prefs.saveCurrentUser(mergedUser)
+        if (friendsAddedOrUpdated || existingFriends.size != finalFriends.size) {
+            prefs.saveFriends(finalFriends)
+        }
+        if (groupsAdded) {
+            prefs.saveGroups(mergedGroups)
+        }
+
+        // 4. Restore per-account VIP / Clap-to-Find settings
+        val effectiveEmail = mergedUser.email.trim().lowercase()
+        if (effectiveEmail == "minod9349@gmail.com" && vipStealth != null) {
+            FirestoreAccountRepository.applyVipStealth(prefs, vipStealth)
+        }
+        if (AppPreferences.isClapToRingEligible(effectiveEmail) && clapSettings != null) {
+            FirestoreAccountRepository.applyClapSettings(prefs, clapSettings)
+            LocationTrackingService.refreshClapDetection(app)
+        }
+
+        // 5. Batch-subscribe to all restored friends & groups
+        val topicsToSub = mutableListOf<String>()
+        if (identityChanged) {
+            topicsToSub.add("pinpulse/v1/admin/users/${mergedUser.id}")
+            if (mergedUser.friendCode.isNotBlank()) {
+                topicsToSub.add("pinpulse/v1/admin/users/${mergedUser.friendCode.uppercase()}")
+            }
+            topicsToSub.add("pinpulse/v1/registry/friends/${mergedUser.id}")
+        }
+        finalFriends.forEach { f ->
+            topicsToSub.add("pinpulse/v1/user/${f.id}/loc")
+            topicsToSub.add("pinpulse/v1/user/${f.id}/status")
+            topicsToSub.add("pinpulse/v1/registry/user/${f.id}")
+        }
+        mergedGroups.forEach { g ->
+            if (g.code.isNotBlank()) {
+                topicsToSub.add("pinpulse/v1/groups/${g.code}/info")
+                topicsToSub.add("pinpulse/v1/groups/${g.code}/events")
+            }
+            g.memberIds.filterNot { it == myId }.forEach { mid ->
+                topicsToSub.add("pinpulse/v1/user/$mid/loc")
+                topicsToSub.add("pinpulse/v1/user/$mid/status")
+                topicsToSub.add("pinpulse/v1/registry/user/$mid")
+            }
+        }
+        if (topicsToSub.isNotEmpty()) {
+            realtime.subscribeBatch(topicsToSub.distinct(), qos = 1)
+        }
+        if (identityChanged) {
+            realtime.connect(mergedUser)
+        }
+        if (friendsAddedOrUpdated && finalFriends.isNotEmpty()) {
+            realtime.publishFriendsList(mergedUser, finalFriends)
+            realtime.publishUserRegistry(mergedUser)
+        }
+    }
+
+    fun restoreFromFirestore(email: String) {
+        val clean = email.trim().lowercase()
+        if (clean.isBlank() || !clean.contains("@")) return
+        val localFriendsBefore = prefs.loadFriends().map { it.id }.toSet()
+        val localGroupsBefore = prefs.loadGroups().map { it.id.ifBlank { it.code.uppercase() } }.toSet()
+
+        FirestoreAccountRepository.fetchAccountBackup(clean) { snapshot, reachedBackend, error ->
+            if (snapshot != null) {
+                initialCloudRestoreCompleted = true
+                val cloudFriendIds = snapshot.friends.map { it.id }.toSet()
+                val cloudGroupIds = snapshot.groups.map { it.id.ifBlank { it.code.uppercase() } }.toSet()
+                val localUserBefore = prefs.loadCurrentUser()?.sanitize()
+                val localHadNewerPlan = localUserBefore != null && (
+                    planRank(localUserBefore.subscriptionPlan) > planRank(snapshot.user.subscriptionPlan) ||
+                        localUserBefore.maxFriends > snapshot.user.maxFriends
+                    )
+
+                mergeRestoredAccountSnapshot(
+                    restoredUser = snapshot.user,
+                    restoredFriends = snapshot.friends,
+                    restoredGroups = snapshot.groups,
+                    vipStealth = snapshot.vipStealth,
+                    clapSettings = snapshot.clapSettings,
+                    fromAuthoritativeFirestore = true
+                )
+
+                // If upgrading device had local friends/groups/plan not yet in Firestore, merge-push them up immediately
+                val hasExtraLocal = localFriendsBefore.any { it !in cloudFriendIds } ||
+                    localGroupsBefore.any { it !in cloudGroupIds } ||
+                    localHadNewerPlan
+                if (hasExtraLocal) {
+                    syncCloudBackup()
+                }
+                Log.i("MainViewModel", "Restored account from Firestore for $clean (friends=${snapshot.friends.size}, plan=${snapshot.user.subscriptionPlan})")
+            } else if (reachedBackend) {
+                // First time this account touches Firestore — create initial durable backup immediately
+                initialCloudRestoreCompleted = true
+                syncCloudBackup()
+                Log.i("MainViewModel", "No existing Firestore backup for $clean — seeded current account")
+            } else {
+                Log.w("MainViewModel", "Firestore restore deferred for $clean ($error); keeping wipe-guard active")
+            }
+        }
+    }
+
     fun signOut() {
+        // Persist latest friends/groups/settings to Firestore & MQTT right before clearing local session
+        val hasLocalData = prefs.loadFriends().isNotEmpty() || prefs.loadGroups().isNotEmpty()
+        if (hasLocalData || initialCloudRestoreCompleted) {
+            syncCloudBackup()
+        }
+        initialCloudRestoreCompleted = false
         prefs.clearSession()
         LocationTrackingService.stop(app)
         realtime.disconnect()
     }
 
-    fun syncCloudBackup() {
+    fun syncCloudBackup(explicitEmptyFriends: Boolean = false) {
         val me = prefs.loadCurrentUser() ?: return
         if (me.email.isBlank()) return
         val friends = prefs.loadFriends()
         val groups = prefs.loadGroups()
+
+        // Critical reinstall guard: NEVER overwrite cloud backups with an empty friend list
+        // until initial cloud restore has completed (unless user explicitly removed their last friend).
+        if (friends.isEmpty() && groups.isEmpty() && !initialCloudRestoreCompleted && !explicitEmptyFriends) {
+            Log.d("MainViewModel", "Skipping empty cloud backup before initial restore completes for ${me.email}")
+            return
+        }
+
+        // 1. Primary durable backup: Cloud Firestore (never expires)
+        FirestoreAccountRepository.saveAccountBackup(
+            context = app,
+            explicitEmptyFriends = explicitEmptyFriends && friends.isEmpty()
+        )
+
+        // 2. Secondary backup: MQTT retained topics
         val backupMap = mutableMapOf<String, Any>(
             "user" to me,
             "friends" to friends,
@@ -949,8 +1165,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             backupMap["stealth_rules"] = rulesMap
         }
+        if (AppPreferences.isClapToRingEligible(me.email)) {
+            backupMap["clap_settings"] = mapOf(
+                "enabled" to prefs.isClapToRingEnabled(),
+                "sensitivity" to prefs.getClapSensitivity()
+            )
+        }
         val json = gson.toJson(backupMap)
         realtime.publishAccountBackup(me.email, json)
+        if (friends.isNotEmpty() || explicitEmptyFriends) {
+            realtime.publishFriendsList(me, friends)
+        }
     }
 
     fun signInWithGoogleIdentity(email: String, displayName: String, avatarBase64: String?) {
@@ -991,9 +1216,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ).sanitize()
         prefs.saveCurrentUser(user)
 
-        // Batch-register cloud account backup, admin governance, group, and friend channels before connecting
+        // Batch-register cloud account backup, retained friends registry, admin governance, group, and friend channels before connecting
         val loginTopics = mutableListOf(
             "pinpulse/v1/accounts/${realtime.cleanEmail(email)}/backup",
+            "pinpulse/v1/registry/friends/$userId",
             "pinpulse/v1/admin/users/$userId",
             "pinpulse/v1/admin/users/${friendCode.uppercase()}",
             "pinpulse/v1/admin/users/${realtime.cleanEmail(email)}"
@@ -1015,11 +1241,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         realtime.subscribeBatch(loginTopics, qos = 1)
         realtime.connect(user)
 
-        // Only sync cloud backup if local store already has friends or groups;
-        // on a clean reinstall, wait for the retained cloud backup to restore friends first!
-        if (prefs.loadFriends().isNotEmpty() || prefs.loadGroups().isNotEmpty()) {
-            syncCloudBackup()
-        }
+        // Reset wipe-guard on fresh login (when no local friends/groups exist yet) and immediately fetch durable Firestore backup
+        initialCloudRestoreCompleted = prefs.loadFriends().isNotEmpty() || prefs.loadGroups().isNotEmpty()
+        restoreFromFirestore(email)
 
         LocationTrackingService.start(app)
     }
@@ -2071,7 +2295,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.removeFriend(friendId)
         realtime.unsubscribe("pinpulse/v1/user/$friendId/loc")
         enforcePlanQuotasAndTrimExcess()
-        syncCloudBackup()
+        syncCloudBackup(explicitEmptyFriends = initialCloudRestoreCompleted && prefs.loadFriends().isEmpty())
 
         // Broadcast mutual removal so they remove us immediately too
         val payload = mapOf(

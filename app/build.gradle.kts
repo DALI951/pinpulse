@@ -115,6 +115,7 @@ dependencies {
     implementation(libs.osmdroid.android)
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.auth.ktx)
+    implementation(libs.firebase.firestore)
 
     debugImplementation(libs.androidx.ui.tooling)
 }

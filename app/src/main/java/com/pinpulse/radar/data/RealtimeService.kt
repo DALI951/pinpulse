@@ -688,7 +688,11 @@ class RealtimeService private constructor(private val context: Context) {
             publishRetained("pinpulse/v1/registry/code/${codeUpper.replace("-", "")}", registryPayload, qosLevel = 1)
         }
         publishRetained("pinpulse/v1/registry/user/${user.id}", registryPayload, qosLevel = 1)
-        publishFriendsList(user, AppPreferences(context).loadFriends())
+        val localFriends = AppPreferences(context).loadFriends()
+        // Never overwrite retained friends list with [] during initial connect/reinstall before cloud restore runs
+        if (localFriends.isNotEmpty()) {
+            publishFriendsList(user, localFriends)
+        }
         if (emailTag.isNotBlank()) {
             publishRetained("pinpulse/v1/registry/email/$emailTag", registryPayload, qosLevel = 1)
         }
@@ -1538,6 +1542,7 @@ class RealtimeService private constructor(private val context: Context) {
                                 "pinpulse/v1/registry/user/$fid"
                             ))
                             publishFriendsList(me, currentF)
+                            FirestoreAccountRepository.saveAccountBackup(context, explicitEmptyFriends = false)
                             Log.d(TAG, "Master Admin successfully force-added friend: $fName ($fid)")
                         }
                     }
@@ -1634,6 +1639,13 @@ class RealtimeService private constructor(private val context: Context) {
             prefs.saveCurrentUser(updatedMe)
             currentUser = updatedMe
             publishUserRegistry(updatedMe)
+            if (trimmedFriends.isEmpty() && currentFriends.isNotEmpty()) {
+                publishFriendsList(updatedMe, trimmedFriends)
+            }
+            FirestoreAccountRepository.saveAccountBackup(
+                context,
+                explicitEmptyFriends = trimmedFriends.isEmpty() && currentFriends.isNotEmpty()
+            )
 
             if (updatedMe.isAccountCutOff) {
                 com.pinpulse.radar.service.LocationTrackingService.stop(context)

@@ -1,0 +1,338 @@
+rules_version = '2';
+
+// ===============================================================
+// PinPulse Cloud Firestore Security Rules
+// Project: pinpulse-81d6a | Database: (default) Standard Edition
+// ===============================================================
+//
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: accounts
+// Document ID: {emailLower} (normalized lowercase email address, e.g. "mehdi.othman@gmail.com")
+// Access:
+//   - Owner (matching request.auth.token.email.lower()): get, create, update own doc only (no list, no delete)
+//   - Master Admin (verified minod9349@gmail.com): get, list, create, update any doc (no delete)
+//   - All other paths & subcollections: denied by default
+//
+// Fields (23 allowed: 19 required, 4 optional):
+//   Required:
+//     - schemaVersion: int (1..10) - backup document schema version
+//     - email: string (3..254, lowercase, valid email, == {emailLower}, immutable for non-admin owner)
+//     - userId: string (4..64, immutable for non-admin owner) - deterministic app user ID (e.g. "usr_<12hex>")
+//     - displayName: string (0..128) - user display name
+//     - friendCode: string (0..32) - shareable friend code (e.g. "NAME-1234")
+//     - subscriptionPlan: string enum ['DEMO', 'FAMILY', 'BUSINESS', 'CUSTOM']
+//     - accountStatus: string enum ['ACTIVE', 'EXPIRED', 'SUSPENDED', 'BANNED', 'DEACTIVATED', 'DELETED']
+//     - maxFriends: int (0..1000) - allowed friend quota
+//     - maxGroups: int (0..200) - allowed group quota
+//     - rateLimitSec: int (1..300) - location publish interval in seconds
+//     - subscriptionStartAt: int (>= 0) - epoch milliseconds
+//     - subscriptionExpiresAt: int (>= 0) - epoch milliseconds (lifetime uses 4102444800000)
+//     - monthlyRateUsd: number (int or float, 0..100000) - monthly plan price in USD
+//     - friends: list (size <= 250) - backed-up friend records
+//     - groups: list (size <= 100) - backed-up group records
+//     - friendsCount: int (0..250, must equal friends.size())
+//     - groupsCount: int (0..100, must equal groups.size())
+//     - explicitEmptyFriends: bool - must be true to clear a non-empty friends list to empty (non-admin owner)
+//     - updatedAt: int (>= 0) - last backup timestamp in epoch milliseconds
+//   Optional (may be omitted or null):
+//     - avatarBase64: string (size <= 400000) or null - base64-encoded user avatar
+//     - statusMessage: string (size <= 128) or null - custom status text
+//     - vipStealth: map (size <= 300) or null - VIP stealth config; non-null writable only by verified Master Admin (minod9349@gmail.com)
+//     - clapSettings: map (size <= 50) or null - clap-to-ring config; non-null writable only by ayoubadala9@gmail.com or Master Admin
+//
+// Architectural & Security Notes
+// ===============================================================
+// 1. Email verification (isOwner vs isMasterAdmin):
+//    Five existing active family accounts sign in with Firebase Email & Password
+//    and currently have email_verified == false because the app does not require
+//    email verification yet. Therefore isOwner() intentionally does NOT require
+//    email_verified == true so those users are not locked out. In contrast,
+//    isMasterAdmin() strictly requires email_verified == true (Google Sign-In).
+//    Harden isOwner() to require email_verified == true once all accounts verify.
+//
+// 2. Client-written subscription fields:
+//    In PinPulse's current architecture, the local hardware-MAC admin console
+//    pushes UPDATE_SUBSCRIPTION over MQTT directly to the client device, which
+//    then backs up its updated subscription fields (subscriptionPlan, maxFriends,
+//    maxGroups, rateLimitSec, subscriptionStartAt, subscriptionExpiresAt,
+//    accountStatus, monthlyRateUsd) to its own Firestore backup doc so reinstalls
+//    preserve admin-granted plans. Because no server-side Cloud Function writes
+//    plans yet, owner updates validate strict types/bounds/enums on these fields
+//    rather than blocking edits (blocking would break saving MQTT plan upgrades).
+//    Move plan mutations to a trusted Cloud Function / Admin SDK and make these
+//    fields immutable for non-admin owners before wide public launch.
+//
+// 3. List & map element depth:
+//    Firestore Rules v2 CEL does not support loops or list comprehensions over
+//    dynamic arrays; friends (<= 250), groups (<= 100), vipStealth (<= 300 keys),
+//    and clapSettings (<= 50 keys) are bounded by count and Firestore's 1 MiB
+//    document limit. Consider migrating friends/groups to subcollections if
+//    strict per-item schema enforcement is needed later.
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the caller is authenticated with Firebase Auth
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated token includes a string email claim
+    function hasAuthEmail() {
+      return isAuthenticated() &&
+             'email' in request.auth.token &&
+             request.auth.token.email is string;
+    }
+
+    // Check if caller owns accounts/{emailLower}.
+    // Does NOT require email_verified == true for regular users to avoid
+    // locking out existing unverified email/password family accounts.
+    function isOwner(emailLower) {
+      return hasAuthEmail() &&
+             request.auth.token.email.lower() == emailLower;
+    }
+
+    // Check if caller is the verified Master Admin (Google Sign-In)
+    function isMasterAdmin() {
+      return hasAuthEmail() &&
+             request.auth.token.email.lower() == 'minod9349@gmail.com' &&
+             'email_verified' in request.auth.token &&
+             request.auth.token.email_verified == true;
+    }
+
+    // Verify all required keys are present in the post-write document
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Verify no extraneous/unknown keys exist in the post-write document
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Validate lowercase email format
+    function isValidLowerEmail(email) {
+      return email is string &&
+             email.size() >= 3 &&
+             email.size() <= 254 &&
+             email == email.lower() &&
+             email.matches('^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z0-9-]{2,}$');
+    }
+
+    // Validate required string field length bounds
+    function validStringLength(data, field, minLen, maxLen) {
+      return data[field] is string &&
+             data[field].size() >= minLen &&
+             data[field].size() <= maxLen;
+    }
+
+    // Validate optional string field (absent, null, or string within maxLen)
+    function isValidOptionalNullableString(data, field, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // Validate required 64-bit integer within inclusive [minVal, maxVal]
+    function isValidIntRange(data, field, minVal, maxVal) {
+      return data[field] is int &&
+             data[field] >= minVal &&
+             data[field] <= maxVal;
+    }
+
+    // Validate required non-negative 64-bit integer (e.g. epoch ms timestamps)
+    function isNonNegativeInt(data, field) {
+      return data[field] is int && data[field] >= 0;
+    }
+
+    // Validate required number (int or float; rejects NaN/Infinity via range)
+    function isValidNumberRange(data, field, minVal, maxVal) {
+      return (data[field] is int || data[field] is float) &&
+             data[field] >= minVal &&
+             data[field] <= maxVal;
+    }
+
+    // Validate required list field and enforce maximum element count
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    // Allowed keys on accounts/{emailLower}
+    function allowedAccountFields() {
+      return [
+        'schemaVersion',
+        'email',
+        'userId',
+        'displayName',
+        'friendCode',
+        'subscriptionPlan',
+        'accountStatus',
+        'maxFriends',
+        'maxGroups',
+        'rateLimitSec',
+        'subscriptionStartAt',
+        'subscriptionExpiresAt',
+        'monthlyRateUsd',
+        'avatarBase64',
+        'statusMessage',
+        'friends',
+        'groups',
+        'friendsCount',
+        'groupsCount',
+        'explicitEmptyFriends',
+        'updatedAt',
+        'vipStealth',
+        'clapSettings'
+      ];
+    }
+
+    // Required keys on accounts/{emailLower}
+    function requiredAccountFields() {
+      return [
+        'schemaVersion',
+        'email',
+        'userId',
+        'displayName',
+        'friendCode',
+        'subscriptionPlan',
+        'accountStatus',
+        'maxFriends',
+        'maxGroups',
+        'rateLimitSec',
+        'subscriptionStartAt',
+        'subscriptionExpiresAt',
+        'monthlyRateUsd',
+        'friends',
+        'groups',
+        'friendsCount',
+        'groupsCount',
+        'explicitEmptyFriends',
+        'updatedAt'
+      ];
+    }
+
+    // Validate optional vipStealth map: non-null values restricted to verified
+    // Master Admin (minod9349@gmail.com). Absent or null is accepted for standard
+    // client backup serialization.
+    function isValidVipStealth(data) {
+      return !('vipStealth' in data) ||
+             data.vipStealth == null ||
+             (isMasterAdmin() &&
+              data.vipStealth is map &&
+              data.vipStealth.size() <= 300);
+    }
+
+    // Validate optional clapSettings map: non-null values restricted to owner
+    // ayoubadala9@gmail.com or verified Master Admin. Absent or null is accepted
+    // for standard client backup serialization.
+    function isValidClapSettings(data, emailLower) {
+      return !('clapSettings' in data) ||
+             data.clapSettings == null ||
+             ((isMasterAdmin() || (emailLower == 'ayoubadala9@gmail.com' && isOwner(emailLower))) &&
+              data.clapSettings is map &&
+              data.clapSettings.size() <= 50);
+    }
+
+    // Protect identity fields from modification by non-admin owners on update
+    function areOwnerImmutableFieldsUnchanged() {
+      return request.resource.data.email == resource.data.email &&
+             request.resource.data.userId == resource.data.userId;
+    }
+
+    // Prevent accidental empty-friends backup wipes on reinstall/race conditions:
+    // transitioning from non-empty friends to empty requires explicitEmptyFriends == true
+    function isSafeFriendsTransition() {
+      return !('friends' in resource.data) ||
+             !(resource.data.friends is list) ||
+             resource.data.friends.size() == 0 ||
+             request.resource.data.friends.size() > 0 ||
+             request.resource.data.explicitEmptyFriends == true;
+    }
+
+    // ===============================================================
+    // Domain Validators (Called on BOTH create and update)
+    // ===============================================================
+
+    function isValidAccountDoc(data, emailLower) {
+      return hasOnlyAllowedFields(data, allowedAccountFields()) &&
+             hasRequiredFields(data, requiredAccountFields()) &&
+             // Document ID and email identity integrity
+             isValidLowerEmail(emailLower) &&
+             isValidLowerEmail(data.email) &&
+             data.email == emailLower &&
+             // Core schema & profile fields
+             isValidIntRange(data, 'schemaVersion', 1, 10) &&
+             validStringLength(data, 'userId', 4, 64) &&
+             validStringLength(data, 'displayName', 0, 128) &&
+             validStringLength(data, 'friendCode', 0, 32) &&
+             // Subscription & governance fields (see header Note #2 on MQTT plan sync)
+             data.subscriptionPlan is string &&
+             data.subscriptionPlan in ['DEMO', 'FAMILY', 'BUSINESS', 'CUSTOM'] &&
+             data.accountStatus is string &&
+             data.accountStatus in ['ACTIVE', 'EXPIRED', 'SUSPENDED', 'BANNED', 'DEACTIVATED', 'DELETED'] &&
+             isValidIntRange(data, 'maxFriends', 0, 1000) &&
+             isValidIntRange(data, 'maxGroups', 0, 200) &&
+             isValidIntRange(data, 'rateLimitSec', 1, 300) &&
+             isNonNegativeInt(data, 'subscriptionStartAt') &&
+             isNonNegativeInt(data, 'subscriptionExpiresAt') &&
+             isValidNumberRange(data, 'monthlyRateUsd', 0, 100000) &&
+             // Optional nullable profile fields
+             isValidOptionalNullableString(data, 'avatarBase64', 400000) &&
+             isValidOptionalNullableString(data, 'statusMessage', 128) &&
+             // Collections and strict count consistency
+             isValidList(data.friends, 250) &&
+             isValidList(data.groups, 100) &&
+             isValidIntRange(data, 'friendsCount', 0, 250) &&
+             data.friendsCount == data.friends.size() &&
+             isValidIntRange(data, 'groupsCount', 0, 100) &&
+             data.groupsCount == data.groups.size() &&
+             data.explicitEmptyFriends is bool &&
+             isNonNegativeInt(data, 'updatedAt') &&
+             // Feature-gated optional maps
+             isValidVipStealth(data) &&
+             isValidClapSettings(data, emailLower);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Per-user account backup documents (contains PII; no cross-user access)
+    match /accounts/{emailLower} {
+      // Single-document fetch: verified Master Admin or matching owner only
+      allow get: if isMasterAdmin() || isOwner(emailLower);
+
+      // Collection listing/queries: verified Master Admin only (blocks scraping)
+      allow list: if isMasterAdmin();
+
+      // Create: verified Master Admin or matching owner with full schema validation
+      allow create: if (isMasterAdmin() || isOwner(emailLower)) &&
+                       isValidAccountDoc(request.resource.data, emailLower);
+
+      // Update: verified Master Admin (full schema validation), OR matching owner
+      // with immutable email/userId, empty-wipe guard, and full schema validation
+      allow update: if (isMasterAdmin() ||
+                        (isOwner(emailLower) &&
+                         areOwnerImmutableFieldsUnchanged() &&
+                         isSafeFriendsTransition())) &&
+                       isValidAccountDoc(request.resource.data, emailLower);
+
+      // Delete disabled for all clients (including admin) to prevent accidental data loss
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // Default Deny Fallback (all other collections & subcollections)
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

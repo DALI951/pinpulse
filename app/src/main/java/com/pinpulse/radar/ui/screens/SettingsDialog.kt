@@ -992,6 +992,7 @@ fun SettingsDialog(
                 val clapPrefs = remember { com.pinpulse.radar.data.AppPreferences(context) }
                 var clapEnabled by remember { mutableStateOf(clapPrefs.isClapToRingEnabled()) }
                 var clapSensitivity by remember { mutableStateOf(clapPrefs.getClapSensitivity()) }
+                var clapRequiredCount by remember { mutableStateOf(clapPrefs.getClapRequiredCount()) }
                 val clapStatus by com.pinpulse.radar.util.ClapDetectorManager.status.collectAsState()
                 var hasMicPerm by remember {
                     mutableStateOf(com.pinpulse.radar.util.ClapDetectorManager.hasMicrophonePermission(context))
@@ -1045,7 +1046,10 @@ fun SettingsDialog(
                                         text = when {
                                             !clapEnabled -> "Paused — toggle on to listen"
                                             !hasMicPerm -> "Microphone permission needed"
-                                            clapStatus.isListening -> "Always-on mic active • Double-clap to ring"
+                                            clapStatus.isListening && clapStatus.pendingClapCount > 0 ->
+                                                "👏 Clap ${clapStatus.pendingClapCount}/$clapRequiredCount heard..."
+                                            clapStatus.isListening ->
+                                                "Always-on mic active • Clap ${clapRequiredCount}x fast to ring"
                                             !clapStatus.lastError.isNullOrBlank() -> clapStatus.lastError ?: "Reconnecting mic..."
                                             else -> "Starting background microphone..."
                                         },
@@ -1064,6 +1068,7 @@ fun SettingsDialog(
                                 onCheckedChange = { checked ->
                                     clapEnabled = checked
                                     clapPrefs.setClapToRingEnabled(checked)
+                                    viewModel.syncCloudBackup()
                                     if (checked && !hasMicPerm) {
                                         micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                     } else {
@@ -1113,6 +1118,7 @@ fun SettingsDialog(
                                         .clickable {
                                             clapSensitivity = level
                                             clapPrefs.setClapSensitivity(level)
+                                            viewModel.syncCloudBackup()
                                             com.pinpulse.radar.util.ClapDetectorManager.refresh(context)
                                         }
                                         .padding(vertical = 7.dp)
@@ -1125,6 +1131,50 @@ fun SettingsDialog(
                                     )
                                 }
                             }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text("Trigger Pattern:", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TextMuted)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(2 to "2 Claps (Fast)", 3 to "3 Claps (Strict)").forEach { (cnt, label) ->
+                                val selected = clapRequiredCount == cnt
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) PulseGreen.copy(alpha = 0.2f) else Color(0xFF131D2E))
+                                        .border(
+                                            1.dp,
+                                            if (selected) PulseGreen else Color(0xFF263447),
+                                            RoundedCornerShape(8.dp)
+                                        )
+                                        .clickable {
+                                            clapRequiredCount = cnt
+                                            clapPrefs.setClapRequiredCount(cnt)
+                                            viewModel.syncCloudBackup()
+                                            com.pinpulse.radar.util.ClapDetectorManager.refresh(context)
+                                        }
+                                        .padding(vertical = 7.dp)
+                                ) {
+                                    Text(
+                                        label,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (selected) PulseGreen else TextMuted
+                                    )
+                                }
+                            }
+                        }
+
+                        if (clapEnabled && clapStatus.lastDebugHint.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "Status: ${clapStatus.lastDebugHint}",
+                                fontSize = 10.sp,
+                                color = TextMuted
+                            )
                         }
 
                         Spacer(modifier = Modifier.height(10.dp))
