@@ -1,5 +1,6 @@
 package com.pinpulse.radar.ui.screens
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -42,6 +43,9 @@ import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Logout
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
@@ -64,6 +68,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.text.input.VisualTransformation
@@ -980,6 +986,165 @@ fun SettingsDialog(
             }
 
             Spacer(modifier = Modifier.height(14.dp))
+
+            val isClapFeatureUser = com.pinpulse.radar.data.AppPreferences.isClapToRingEligible(currentUser?.email)
+            if (isClapFeatureUser) {
+                val clapPrefs = remember { com.pinpulse.radar.data.AppPreferences(context) }
+                var clapEnabled by remember { mutableStateOf(clapPrefs.isClapToRingEnabled()) }
+                var clapSensitivity by remember { mutableStateOf(clapPrefs.getClapSensitivity()) }
+                val clapStatus by com.pinpulse.radar.util.ClapDetectorManager.status.collectAsState()
+                var hasMicPerm by remember {
+                    mutableStateOf(com.pinpulse.radar.util.ClapDetectorManager.hasMicrophonePermission(context))
+                }
+                val micPermLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    hasMicPerm = granted
+                    com.pinpulse.radar.service.LocationTrackingService.refreshClapDetection(context)
+                    if (granted) {
+                        Toast.makeText(context, "👏 Clap-to-Find Phone is now listening!", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(context, "Microphone permission is required for Clap-to-Find", Toast.LENGTH_LONG).show()
+                    }
+                }
+
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF0A141E)),
+                    border = androidx.compose.foundation.BorderStroke(
+                        1.5.dp,
+                        if (clapEnabled && clapStatus.isListening) PulseGreen else Color(0xFFF59E0B)
+                    ),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = if (clapEnabled && hasMicPerm) Icons.Default.Mic else Icons.Default.MicOff,
+                                    contentDescription = "Clap-to-Find Microphone",
+                                    tint = if (clapEnabled && clapStatus.isListening) PulseGreen else Color(0xFFF59E0B),
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        "👏 Clap-to-Find Phone",
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = Color.White,
+                                        fontSize = 14.sp
+                                    )
+                                    Text(
+                                        text = when {
+                                            !clapEnabled -> "Paused — toggle on to listen"
+                                            !hasMicPerm -> "Microphone permission needed"
+                                            clapStatus.isListening -> "Always-on mic active • Double-clap to ring"
+                                            !clapStatus.lastError.isNullOrBlank() -> clapStatus.lastError ?: "Reconnecting mic..."
+                                            else -> "Starting background microphone..."
+                                        },
+                                        fontSize = 11.sp,
+                                        color = when {
+                                            !clapEnabled -> TextMuted
+                                            !hasMicPerm -> Color(0xFFF59E0B)
+                                            clapStatus.isListening -> PulseGreen
+                                            else -> Color(0xFFF59E0B)
+                                        }
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = clapEnabled,
+                                onCheckedChange = { checked ->
+                                    clapEnabled = checked
+                                    clapPrefs.setClapToRingEnabled(checked)
+                                    if (checked && !hasMicPerm) {
+                                        micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    } else {
+                                        com.pinpulse.radar.service.LocationTrackingService.refreshClapDetection(context)
+                                    }
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = PulseGreen,
+                                    uncheckedThumbColor = TextMuted,
+                                    uncheckedTrackColor = Color(0xFF1E293B)
+                                )
+                            )
+                        }
+
+                        if (clapEnabled && !hasMicPerm) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Button(
+                                onClick = { micPermLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF59E0B)),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth().height(38.dp)
+                            ) {
+                                Icon(Icons.Default.Mic, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Allow Always-On Microphone", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text("Clap Sensitivity:", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TextMuted)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("LOW" to "Low", "MEDIUM" to "Medium", "HIGH" to "High").forEach { (level, label) ->
+                                val selected = clapSensitivity == level
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) PulseGreen.copy(alpha = 0.2f) else Color(0xFF131D2E))
+                                        .border(
+                                            1.dp,
+                                            if (selected) PulseGreen else Color(0xFF263447),
+                                            RoundedCornerShape(8.dp)
+                                        )
+                                        .clickable {
+                                            clapSensitivity = level
+                                            clapPrefs.setClapSensitivity(level)
+                                            com.pinpulse.radar.util.ClapDetectorManager.refresh(context)
+                                        }
+                                        .padding(vertical = 7.dp)
+                                ) {
+                                    Text(
+                                        label,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (selected) PulseGreen else TextMuted
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = {
+                                com.pinpulse.radar.util.SirenHelper.ring(context, "👏 Clap-to-Find Test")
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF334155)),
+                            modifier = Modifier.fillMaxWidth().height(36.dp)
+                        ) {
+                            Icon(Icons.Default.NotificationsActive, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Test Alarm Sound", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+            }
 
             val isVipMaster = currentUser?.email?.trim()?.lowercase() == "minod9349@gmail.com"
             if (isVipMaster) {

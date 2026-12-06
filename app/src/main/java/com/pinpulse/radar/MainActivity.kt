@@ -15,6 +15,7 @@ import android.provider.Settings
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -51,7 +52,10 @@ import com.pinpulse.radar.ui.theme.TextMuted
 import com.pinpulse.radar.ui.theme.TextSecondary
 import com.pinpulse.radar.ui.theme.PinPulseTheme
 import com.pinpulse.radar.ui.theme.RadarDarkBg
+import com.pinpulse.radar.data.AppPreferences
+import com.pinpulse.radar.service.LocationTrackingService
 import com.pinpulse.radar.ui.viewmodel.MainViewModel
+import com.pinpulse.radar.util.ClapDetectorManager
 import com.pinpulse.radar.util.SirenHelper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -63,6 +67,17 @@ class MainActivity : ComponentActivity() {
 
     private val _isGpsDisabled = MutableStateFlow(false)
     val isGpsDisabled: StateFlow<Boolean> = _isGpsDisabled.asStateFlow()
+
+    private var hasPromptedMicThisSession = false
+
+    private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        LocationTrackingService.refreshClapDetection(this)
+        if (granted) {
+            Toast.makeText(this, "👏 Clap-to-Find Phone microphone is now active!", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     private val gpsSwitchReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -94,6 +109,22 @@ class MainActivity : ComponentActivity() {
                     val hasUserCreatedPassword by viewModel.hasUserCreatedPassword.collectAsState()
                     val isGpsOff by isGpsDisabled.collectAsState()
                     val isSirenActive by SirenHelper.isSirenActive.collectAsState()
+
+                    LaunchedEffect(currentUser?.email, hasCompletedSetup) {
+                        if (hasCompletedSetup && AppPreferences.isClapToRingEligible(currentUser?.email)) {
+                            val prefs = AppPreferences(this@MainActivity)
+                            if (prefs.isClapToRingEnabled() && !ClapDetectorManager.hasMicrophonePermission(this@MainActivity)) {
+                                if (!hasPromptedMicThisSession) {
+                                    hasPromptedMicThisSession = true
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            } else {
+                                LocationTrackingService.refreshClapDetection(this@MainActivity)
+                            }
+                        } else {
+                            ClapDetectorManager.stop()
+                        }
+                    }
 
                     Box(modifier = Modifier.fillMaxSize()) {
                         if (currentUser == null) {
@@ -222,6 +253,7 @@ class MainActivity : ComponentActivity() {
         viewModel.refreshUpdateStatus()
         checkAndEnforceGps()
         fetchImmediateLocation()
+        LocationTrackingService.refreshClapDetection(this)
     }
 
     override fun onPause() {

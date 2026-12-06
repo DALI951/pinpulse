@@ -40,6 +40,7 @@ import com.pinpulse.radar.data.RealtimeService
 import com.pinpulse.radar.model.AlertMessage
 import com.pinpulse.radar.model.LocationPacket
 import com.pinpulse.radar.model.User
+import com.pinpulse.radar.util.ClapDetectorManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,12 +61,31 @@ class LocationTrackingService : Service() {
 
         const val ACTION_START = "ACTION_START_TRACKING"
         const val ACTION_STOP = "ACTION_STOP_TRACKING"
+        const val ACTION_REFRESH_CLAP = "ACTION_REFRESH_CLAP_DETECTOR"
         const val ACTION_KEEPALIVE_ALARM = "com.pinpulse.radar.ACTION_KEEPALIVE_ALARM"
+
+        fun refreshClapDetection(context: Context) {
+            val appCtx = context.applicationContext
+            val existing = activeInstance
+            if (isServiceRunningInForeground && existing != null) {
+                existing.syncClapDetector(promoteMicrophoneFgsIfForeground = true)
+                return
+            }
+            if (ClapDetectorManager.shouldListen(appCtx)) {
+                start(appCtx)
+                ClapDetectorManager.refresh(appCtx)
+            } else {
+                ClapDetectorManager.refresh(appCtx)
+            }
+        }
 
         private val backgroundPulseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         @Volatile
         private var isServiceRunningInForeground = false
+
+        @Volatile
+        private var hasMicrophoneFgsType = false
 
         @Volatile
         private var activeInstance: LocationTrackingService? = null
@@ -477,6 +497,7 @@ class LocationTrackingService : Service() {
             requestLocationUpdates()
         }
         pollBestAvailableLocation()
+        syncClapDetector(promoteMicrophoneFgsIfForeground = isAppInForeground(this))
     }
 
     @Suppress("DEPRECATION")
@@ -527,6 +548,7 @@ class LocationTrackingService : Service() {
                 if (me == null || forceStop || statusUpper in listOf("DELETED", "BANNED", "DEACTIVATED")) {
                     isExplicitlyStopped = true
                     isServiceRunningInForeground = false
+                    hasMicrophoneFgsType = false
                     handleStopTracking()
                     try {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -537,6 +559,14 @@ class LocationTrackingService : Service() {
                         }
                     } catch (_: Exception) {}
                     stopSelf()
+                } else {
+                    isExplicitlyStopped = false
+                    startForegroundTracking()
+                }
+            }
+            ACTION_REFRESH_CLAP -> {
+                if (isServiceRunningInForeground) {
+                    syncClapDetector(promoteMicrophoneFgsIfForeground = true)
                 } else {
                     isExplicitlyStopped = false
                     startForegroundTracking()
@@ -561,33 +591,65 @@ class LocationTrackingService : Service() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val canUseLocationFgs = hasLocationPermission(this) &&
                     (hasBackgroundLocationPermission(this) || isAppInForeground(this))
+                val wantsMicFgs = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    ClapDetectorManager.shouldListen(this)
 
                 if (canUseLocationFgs) {
-                    try {
-                        startForeground(
-                            NOTIFICATION_ID,
-                            notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-                        )
-                        startedFgs = true
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "LOCATION FGS type rejected (${t.message}), trying DATA_SYNC fallback")
-                    }
-                }
-                if (!startedFgs) {
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    if (wantsMicFgs && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        try {
                             startForeground(
                                 NOTIFICATION_ID,
                                 notification,
-                                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                             )
-                        } else {
-                            startForeground(NOTIFICATION_ID, notification)
+                            startedFgs = true
+                            hasMicrophoneFgsType = true
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "LOCATION|MICROPHONE FGS rejected (${t.message}), trying LOCATION only")
                         }
-                        startedFgs = true
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "DATA_SYNC FGS fallback rejected: ${t.message}")
+                    }
+                    if (!startedFgs) {
+                        try {
+                            startForeground(
+                                NOTIFICATION_ID,
+                                notification,
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                            )
+                            startedFgs = true
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "LOCATION FGS type rejected (${t.message}), trying DATA_SYNC fallback")
+                        }
+                    }
+                }
+                if (!startedFgs) {
+                    if (wantsMicFgs && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        try {
+                            startForeground(
+                                NOTIFICATION_ID,
+                                notification,
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                            )
+                            startedFgs = true
+                            hasMicrophoneFgsType = true
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "DATA_SYNC|MICROPHONE FGS rejected (${t.message}), trying DATA_SYNC only")
+                        }
+                    }
+                    if (!startedFgs) {
+                        try {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                startForeground(
+                                    NOTIFICATION_ID,
+                                    notification,
+                                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                                )
+                            } else {
+                                startForeground(NOTIFICATION_ID, notification)
+                            }
+                            startedFgs = true
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "DATA_SYNC FGS fallback rejected: ${t.message}")
+                        }
                     }
                 }
             } else {
@@ -627,6 +689,7 @@ class LocationTrackingService : Service() {
             requestLocationUpdates()
         }
 
+        syncClapDetector(promoteMicrophoneFgsIfForeground = false)
         pollBestAvailableLocation()
 
         if (heartbeatJob?.isActive != true) {
@@ -1224,6 +1287,7 @@ class LocationTrackingService : Service() {
     }
 
     private fun handleStopTracking() {
+        ClapDetectorManager.stop()
         heartbeatJob?.cancel()
         heartbeatJob = null
         isListenersRegistered = false
@@ -1369,9 +1433,42 @@ class LocationTrackingService : Service() {
         }
     }
 
+    private fun syncClapDetector(promoteMicrophoneFgsIfForeground: Boolean) {
+        if (ClapDetectorManager.shouldListen(this)) {
+            if (promoteMicrophoneFgsIfForeground &&
+                !hasMicrophoneFgsType &&
+                isServiceRunningInForeground &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                isAppInForeground(this)
+            ) {
+                try {
+                    val notification = buildNotification("24/7 Live Radar + Clap-to-Find Active")
+                    val canUseLocationFgs = hasLocationPermission(this) &&
+                        (hasBackgroundLocationPermission(this) || isAppInForeground(this))
+                    val fgsTypes = if (canUseLocationFgs) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    } else {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    }
+                    startForeground(NOTIFICATION_ID, notification, fgsTypes)
+                    hasMicrophoneFgsType = true
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Could not promote FGS to include MICROPHONE: ${t.message}")
+                }
+            }
+            ClapDetectorManager.refresh(this)
+        } else {
+            ClapDetectorManager.refresh(this)
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        ClapDetectorManager.stop()
         isServiceRunningInForeground = false
+        hasMicrophoneFgsType = false
         if (activeInstance === this) {
             activeInstance = null
         }

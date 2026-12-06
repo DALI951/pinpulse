@@ -420,6 +420,36 @@ class AppPreferences(context: Context) {
         prefs.edit().putString("ring_policy", policy.uppercase()).apply()
     }
 
+    // --- Clap-to-Ring Always-On Microphone Feature (ayoubadala9@gmail.com) ---
+
+    fun isClapToRingEnabled(): Boolean {
+        return prefs.getBoolean("clap_to_ring_enabled", true)
+    }
+
+    fun setClapToRingEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("clap_to_ring_enabled", enabled).apply()
+    }
+
+    fun getClapSensitivity(): String {
+        return prefs.getString("clap_to_ring_sensitivity", "MEDIUM") ?: "MEDIUM"
+    }
+
+    fun setClapSensitivity(level: String) {
+        val clean = when (level.uppercase().trim()) {
+            "LOW", "MEDIUM", "HIGH" -> level.uppercase().trim()
+            else -> "MEDIUM"
+        }
+        prefs.edit().putString("clap_to_ring_sensitivity", clean).apply()
+    }
+
+    companion object {
+        const val CLAP_TO_RING_EMAIL = "ayoubadala9@gmail.com"
+
+        fun isClapToRingEligible(email: String?): Boolean {
+            return email?.trim()?.lowercase() == CLAP_TO_RING_EMAIL
+        }
+    }
+
     fun getRingAllowedUserIds(): Set<String> {
         return prefs.getStringSet("ring_allowed_ids", emptySet()) ?: emptySet()
     }
