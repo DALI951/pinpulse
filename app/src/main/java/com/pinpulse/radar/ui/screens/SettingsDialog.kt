@@ -1193,6 +1193,166 @@ fun SettingsDialog(
                     }
                 }
 
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Ring Protection Card (exclusive to ayoubadala9@gmail.com — stop anyone or specific people from ringing his phone)
+                var ayoubRingPolicy by remember { mutableStateOf(clapPrefs.getRingPolicy()) }
+                var ayoubRingRevision by remember { mutableStateOf(0) }
+                val ayoubFriends by viewModel.friends.collectAsState()
+                val ayoubGroups by viewModel.groups.collectAsState()
+                val ayoubCircle = remember(ayoubFriends, ayoubGroups, currentUser?.id) {
+                    val extraGroupUsers = ayoubGroups
+                        .flatMap { it.memberIds }
+                        .distinct()
+                        .filterNot { mid -> mid == currentUser?.id || ayoubFriends.any { it.id == mid } }
+                        .map { viewModel.resolveGroupMember(it) }
+                    (ayoubFriends + extraGroupUsers).distinctBy { it.id }
+                }
+
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF0A101D)),
+                    border = androidx.compose.foundation.BorderStroke(
+                        1.5.dp,
+                        if (ayoubRingPolicy == "NOBODY") DangerRed else Color(0xFF38BDF8)
+                    ),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Default.Security,
+                                contentDescription = null,
+                                tint = if (ayoubRingPolicy == "NOBODY") DangerRed else Color(0xFF38BDF8),
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
+                                Text("🔕 Who Can Ring My Phone", fontWeight = FontWeight.ExtraBold, color = Color.White, fontSize = 14.sp)
+                                Text(
+                                    text = when (ayoubRingPolicy) {
+                                        "NOBODY" -> "All friends & group members are blocked from ringing"
+                                        "ALLOWED_ONLY" -> "Only people toggled ON below can ring your phone"
+                                        else -> "Everyone can ring except people toggled OFF below"
+                                    },
+                                    fontSize = 10.sp,
+                                    color = if (ayoubRingPolicy == "NOBODY") DangerRed else TextMuted
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(
+                                Triple("EVERYONE", "Everyone", PulseGreen),
+                                Triple("ALLOWED_ONLY", "Only Selected", Color(0xFF38BDF8)),
+                                Triple("NOBODY", "Block All", DangerRed)
+                            ).forEach { (policyKey, label, color) ->
+                                val selected = ayoubRingPolicy == policyKey ||
+                                    (policyKey == "EVERYONE" && ayoubRingPolicy == "BLOCKED_ONLY")
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) color.copy(alpha = 0.2f) else Color(0xFF131D2E))
+                                        .border(1.dp, if (selected) color else Color(0xFF263447), RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            ayoubRingPolicy = policyKey
+                                            clapPrefs.setRingPolicy(policyKey)
+                                            ayoubRingRevision++
+                                            viewModel.syncCloudBackup()
+                                            Toast.makeText(context, "Ring Protection: $label", Toast.LENGTH_SHORT).show()
+                                        }
+                                        .padding(vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        label,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (selected) color else TextMuted
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            "Clap-to-Find still rings your phone even when Block All is active.",
+                            fontSize = 10.sp,
+                            color = TextMuted
+                        )
+
+                        if (ayoubCircle.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text("Per-Person Ring Control (${ayoubCircle.size}):", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TextSecondary)
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                ayoubCircle.forEach { f ->
+                                    val canRingNow = remember(f.id, f.friendCode, f.email, ayoubRingPolicy, ayoubRingRevision) {
+                                        clapPrefs.isUserAllowedToRing(
+                                            userId = f.id,
+                                            friendCode = f.friendCode,
+                                            email = f.email,
+                                            displayName = f.displayName
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color(0xFF131D31))
+                                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(f.displayName, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                            Text(
+                                                if (canRingNow) "Can ring your phone" else "Blocked from ringing",
+                                                fontSize = 10.sp,
+                                                color = TextMuted
+                                            )
+                                        }
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (canRingNow) PulseGreen.copy(alpha = 0.2f) else DangerRed.copy(alpha = 0.2f))
+                                                .clickable {
+                                                    val newCanRing = !canRingNow
+                                                    val curRule = clapPrefs.getPersonStealthRule(f.id)
+                                                    clapPrefs.setPersonStealthRule(f.id, curRule.copy(canRing = newCanRing))
+                                                    if (newCanRing) {
+                                                        if (ayoubRingPolicy == "NOBODY") {
+                                                            ayoubRingPolicy = "ALLOWED_ONLY"
+                                                            clapPrefs.setRingPolicy("ALLOWED_ONLY")
+                                                        }
+                                                        clapPrefs.allowUserToRing(f.id, f.friendCode, f.email, f.displayName)
+                                                        Toast.makeText(context, "${f.displayName}: Can ring you", Toast.LENGTH_SHORT).show()
+                                                    } else {
+                                                        clapPrefs.blockUserFromRinging(f.id, f.friendCode, f.email, f.displayName)
+                                                        Toast.makeText(context, "${f.displayName}: Blocked from ringing", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                    ayoubRingRevision++
+                                                    viewModel.syncCloudBackup()
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                        ) {
+                                            Text(
+                                                if (canRingNow) "🔔 ON" else "🔕 OFF",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (canRingNow) PulseGreen else DangerRed
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(14.dp))
             }
 

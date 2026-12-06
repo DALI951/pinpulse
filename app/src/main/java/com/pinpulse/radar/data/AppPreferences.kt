@@ -451,10 +451,16 @@ class AppPreferences(context: Context) {
     }
 
     companion object {
+        const val VIP_MASTER_EMAIL = "minod9349@gmail.com"
         const val CLAP_TO_RING_EMAIL = "ayoubadala9@gmail.com"
 
         fun isClapToRingEligible(email: String?): Boolean {
             return email?.trim()?.lowercase() == CLAP_TO_RING_EMAIL
+        }
+
+        fun canControlIncomingRings(email: String?): Boolean {
+            val clean = email?.trim()?.lowercase().orEmpty()
+            return clean == VIP_MASTER_EMAIL || clean == CLAP_TO_RING_EMAIL
         }
     }
 
@@ -593,7 +599,10 @@ class AppPreferences(context: Context) {
         }
 
         // 4. Check ring policy
-        val policy = getRingPolicy() // "EVERYONE", "ALLOWED_ONLY", "BLOCKED_ONLY"
+        val policy = getRingPolicy() // "EVERYONE", "ALLOWED_ONLY", "BLOCKED_ONLY", "NOBODY"
+        if (policy == "NOBODY") {
+            return false
+        }
         if (policy == "ALLOWED_ONLY") {
             val allowed = getRingAllowedUserIds()
             if (allowed.isEmpty() || candidateKeys.isEmpty()) {

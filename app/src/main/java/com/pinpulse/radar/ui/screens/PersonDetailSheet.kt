@@ -617,6 +617,76 @@ fun PersonDetailSheet(
                         }
                     }
                     Spacer(modifier = Modifier.height(12.dp))
+                } else if (AppPreferences.canControlIncomingRings(currentUser?.email)) {
+                    // Ring-only permission control (e.g. ayoubadala9@gmail.com — no location stealth options)
+                    val appPrefs = remember { AppPreferences(context) }
+                    var canRingAllowed by remember(targetUser.id, targetUser.friendCode, targetUser.email) {
+                        mutableStateOf(
+                            appPrefs.isUserAllowedToRing(
+                                userId = targetUser.id,
+                                friendCode = targetUser.friendCode,
+                                email = targetUser.email,
+                                displayName = targetUser.displayName
+                            )
+                        )
+                    }
+
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp,
+                            if (canRingAllowed) PulseGreen.copy(alpha = 0.7f) else DangerRed.copy(alpha = 0.8f)
+                        ),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    val newCanRing = !canRingAllowed
+                                    val curRule = appPrefs.getPersonStealthRule(targetUser.id)
+                                    appPrefs.setPersonStealthRule(targetUser.id, curRule.copy(canRing = newCanRing))
+                                    if (newCanRing) {
+                                        if (appPrefs.getRingPolicy() == "NOBODY") {
+                                            appPrefs.setRingPolicy("ALLOWED_ONLY")
+                                        }
+                                        appPrefs.allowUserToRing(targetUser.id, targetUser.friendCode, targetUser.email, targetUser.displayName)
+                                        Toast.makeText(context, "Ringing allowed for ${targetUser.displayName}", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        appPrefs.blockUserFromRinging(targetUser.id, targetUser.friendCode, targetUser.email, targetUser.displayName)
+                                        Toast.makeText(context, "Blocked ${targetUser.displayName} from ringing your phone", Toast.LENGTH_SHORT).show()
+                                    }
+                                    canRingAllowed = appPrefs.isUserAllowedToRing(
+                                        userId = targetUser.id,
+                                        friendCode = targetUser.friendCode,
+                                        email = targetUser.email,
+                                        displayName = targetUser.displayName
+                                    )
+                                    viewModel.syncCloudBackup()
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Allow to Ring My Phone", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                Text(
+                                    if (canRingAllowed) "${targetUser.displayName} can ring your siren"
+                                    else "Silently blocked from ringing your phone",
+                                    fontSize = 10.sp,
+                                    color = TextMuted
+                                )
+                            }
+                            Text(
+                                text = if (canRingAllowed) "🔔 ALLOWED" else "🔕 BLOCKED",
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 11.sp,
+                                color = if (canRingAllowed) PulseGreen else DangerRed
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
                 }
             }
 

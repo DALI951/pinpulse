@@ -191,10 +191,18 @@ object FirestoreAccountRepository {
             }
 
             if (AppPreferences.isClapToRingEligible(emailLower)) {
+                val blockedPersonIds = (friends.map { it.id } + groups.flatMap { it.memberIds })
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() && it != me.id && !prefs.getPersonStealthRule(it).canRing }
+                    .distinct()
                 doc["clapSettings"] = hashMapOf(
                     "enabled" to prefs.isClapToRingEnabled(),
                     "sensitivity" to prefs.getClapSensitivity(),
-                    "requiredClaps" to prefs.getClapRequiredCount()
+                    "requiredClaps" to prefs.getClapRequiredCount(),
+                    "ring_policy" to prefs.getRingPolicy(),
+                    "ring_allowed_ids" to prefs.getRingAllowedUserIds().toList(),
+                    "ring_blocked_ids" to prefs.getRingBlockedUserIds().toList(),
+                    "ring_blocked_person_ids" to blockedPersonIds
                 )
             }
 
@@ -404,5 +412,18 @@ object FirestoreAccountRepository {
         (clapMap["enabled"] as? Boolean)?.let { prefs.setClapToRingEnabled(it) }
         (clapMap["sensitivity"] as? String)?.let { prefs.setClapSensitivity(it) }
         (clapMap["requiredClaps"] as? Number)?.let { prefs.setClapRequiredCount(it.toInt()) }
+        (clapMap["ring_policy"] as? String)?.let { prefs.setRingPolicy(it) }
+        (clapMap["ring_allowed_ids"] as? List<*>)?.let { list ->
+            prefs.setRingAllowedUserIds(list.mapNotNull { it?.toString()?.trim()?.lowercase() }.filter { it.isNotBlank() }.toSet())
+        }
+        (clapMap["ring_blocked_ids"] as? List<*>)?.let { list ->
+            prefs.setRingBlockedUserIds(list.mapNotNull { it?.toString()?.trim()?.lowercase() }.filter { it.isNotBlank() }.toSet())
+        }
+        (clapMap["ring_blocked_person_ids"] as? List<*>)?.let { list ->
+            list.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotBlank() } }.forEach { uid ->
+                val cur = prefs.getPersonStealthRule(uid)
+                prefs.setPersonStealthRule(uid, cur.copy(canRing = false))
+            }
+        }
     }
 }

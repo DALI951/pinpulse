@@ -1160,7 +1160,7 @@ class RealtimeService private constructor(private val context: Context) {
         val isAdminOverride = json?.optBoolean("adminOverride", false) == true || json?.optBoolean("isAdmin", false) == true
         val appPrefs = AppPreferences(context)
         val me = currentUser ?: appPrefs.loadCurrentUser()
-        if (!isAdminOverride && me?.email?.trim()?.lowercase() == "minod9349@gmail.com") {
+        if (!isAdminOverride && AppPreferences.canControlIncomingRings(me?.email)) {
             val effectiveCallerName = if (json != null) caller else ""
             if (!appPrefs.isUserAllowedToRing(callerId, callerCode, callerEmail, effectiveCallerName)) {
                 Log.d(TAG, "Silently dropped ring command from blocked/unallowed caller: $caller ($callerId)")
@@ -1392,11 +1392,11 @@ class RealtimeService private constructor(private val context: Context) {
                                     val ageMs = now - alert.timestamp
                                     if (alert.timestamp <= 0L || ageMs < 60_000L) {
                                         val appPrefs = AppPreferences(context)
-                                        val isVip = me?.email?.trim()?.lowercase() == "minod9349@gmail.com"
-                                        val vipAllowed = !isVip || appPrefs.isUserAllowedToRing(alert.senderId, "", "", alert.senderName)
+                                        val hasRingGuard = AppPreferences.canControlIncomingRings(me?.email)
+                                        val ringAllowed = !hasRingGuard || appPrefs.isUserAllowedToRing(alert.senderId, "", "", alert.senderName)
                                         val isFriendOrGroup = appPrefs.loadFriends().any { it.id == alert.senderId || (it.friendCode.isNotBlank() && it.friendCode.equals(alert.senderId, ignoreCase = true)) } ||
                                             appPrefs.loadGroups().any { it.memberIds.contains(alert.senderId) }
-                                        if (isFriendOrGroup && vipAllowed) {
+                                        if (isFriendOrGroup && ringAllowed) {
                                             val canRingFromSos = synchronized(ringDedupLock) {
                                                 val postStopBlocked = (now - lastStopRingTime) < 2500L &&
                                                     (alert.timestamp <= 0L || alert.timestamp <= lastStopRingTime)

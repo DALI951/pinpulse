@@ -1166,9 +1166,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             backupMap["stealth_rules"] = rulesMap
         }
         if (AppPreferences.isClapToRingEligible(me.email)) {
+            val blockedPersonIds = (friends.map { it.id } + groups.flatMap { it.memberIds })
+                .map { it.trim() }
+                .filter { it.isNotBlank() && it != me.id && !prefs.getPersonStealthRule(it).canRing }
+                .distinct()
             backupMap["clap_settings"] = mapOf(
                 "enabled" to prefs.isClapToRingEnabled(),
-                "sensitivity" to prefs.getClapSensitivity()
+                "sensitivity" to prefs.getClapSensitivity(),
+                "requiredClaps" to prefs.getClapRequiredCount(),
+                "ring_policy" to prefs.getRingPolicy(),
+                "ring_allowed_ids" to prefs.getRingAllowedUserIds().toList(),
+                "ring_blocked_ids" to prefs.getRingBlockedUserIds().toList(),
+                "ring_blocked_person_ids" to blockedPersonIds
             )
         }
         val json = gson.toJson(backupMap)
