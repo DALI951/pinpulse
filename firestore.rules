@@ -15,7 +15,7 @@ rules_version = '2';
 //   - Master Admin (verified minod9349@gmail.com): get, list, create, update any doc (no delete)
 //   - All other paths & subcollections: denied by default
 //
-// Fields (23 allowed: 19 required, 4 optional):
+// Fields (25 allowed: 19 required, 6 optional):
 //   Required:
 //     - schemaVersion: int (1..10) - backup document schema version
 //     - email: string (3..254, lowercase, valid email, == {emailLower}, immutable for non-admin owner)
@@ -36,11 +36,52 @@ rules_version = '2';
 //     - groupsCount: int (0..100, must equal groups.size())
 //     - explicitEmptyFriends: bool - must be true to clear a non-empty friends list to empty (non-admin owner)
 //     - updatedAt: int (>= 0) - last backup timestamp in epoch milliseconds
-//   Optional (may be omitted or null):
+//   Optional (may be omitted or null; kept optional for v4.9/v5.0/v5.1 backup compatibility):
 //     - avatarBase64: string (size <= 400000) or null - base64-encoded user avatar
 //     - statusMessage: string (size <= 128) or null - custom status text
 //     - vipStealth: map (size <= 300) or null - VIP stealth config; non-null writable only by verified Master Admin (minod9349@gmail.com)
 //     - clapSettings: map (size <= 50) or null - clap-to-ring config; non-null writable only by ayoubadala9@gmail.com or Master Admin
+//     - fcmToken: string (size <= 512) or null - Firebase Cloud Messaging device registration token for high-priority wake push
+//     - fcmTokenUpdatedAt: int (>= 0) or null - epoch milliseconds when fcmToken was last updated
+//
+// Collection: wakeSignals
+// Document ID: {signalId} (client-generated or Firestore auto-ID)
+// Purpose: Write-only client trigger queue for Cloud Functions (onDocumentCreated) to dispatch
+//          FCM high-priority wake pushes (Milestone 2: Wake Push + Background Doze Sleep Mode).
+//          Cloud Functions Admin SDK verifies friendship/authorization, sends FCM, and deletes the signal.
+// Access:
+//   - Authenticated user with email (hasAuthEmail()): create only (strict schema + senderEmail anti-spoofing)
+//   - Master Admin (verified minod9349@gmail.com): get, list, delete (and create with optional adminOverride == true)
+//   - Update: denied for all clients (write-once queue)
+//
+// Fields (12 allowed: 6 required, 6 optional):
+//   Required:
+//     - type: string enum ['RING_PHONE', 'STOP_RING', 'SOS_EMERGENCY', 'WATCH_PING']
+//     - targetUserId: string (4..64) - target PinPulse user ID
+//     - senderUserId: string (4..64) - sender PinPulse user ID
+//     - senderEmail: string (3..254, lowercase, valid email, must equal request.auth.token.email.lower())
+//     - senderName: string (0..128) - sender display name
+//     - createdAt: int (>= 0) - client creation timestamp in epoch milliseconds
+//   Optional (may be omitted or null):
+//     - targetEmail: string (valid lowercase email 3..254, or "") or null
+//     - targetFriendCode: string (size <= 32) or null
+//     - senderFriendCode: string (size <= 32) or null
+//     - ringId: string (size <= 128) or null
+//     - message: string (size <= 512) or null
+//     - adminOverride: bool or null (true allowed ONLY for verified Master Admin)
+//
+// Collection: config
+// Document ID: runtime (all other doc IDs denied for get/create/update)
+// Purpose: Non-PII global runtime feature flags for FCM wake relay and MQTT background sleep mode.
+// Access:
+//   - Any authenticated user: get config/runtime only
+//   - Master Admin (verified minod9349@gmail.com): get, list, create/update config/runtime (with validation)
+//   - Delete: denied for all clients
+//
+// Fields (3 allowed, all required):
+//   - fcmWakeRelayEnabled: bool - global kill-switch for client wakeSignals relay
+//   - mqttSleepIdleMs: int (30000..1800000) - background MQTT idle disconnect timeout in ms (30s..30m)
+//   - updatedAt: int (>= 0) - last update timestamp in epoch milliseconds
 //
 // Architectural & Security Notes
 // ===============================================================
@@ -140,6 +181,21 @@ service cloud.firestore {
              (data[field] is string && data[field].size() <= maxLen);
     }
 
+    // Validate optional lowercase email field (absent, null, empty string "", or valid lowercase email)
+    function isValidOptionalNullableLowerEmail(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             data[field] == '' ||
+             isValidLowerEmail(data[field]);
+    }
+
+    // Validate optional non-negative 64-bit integer (absent, null, or int >= 0)
+    function isValidOptionalNullableNonNegativeInt(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is int && data[field] >= 0);
+    }
+
     // Validate required 64-bit integer within inclusive [minVal, maxVal]
     function isValidIntRange(data, field, minVal, maxVal) {
       return data[field] is int &&
@@ -189,7 +245,9 @@ service cloud.firestore {
         'explicitEmptyFriends',
         'updatedAt',
         'vipStealth',
-        'clapSettings'
+        'clapSettings',
+        'fcmToken',
+        'fcmTokenUpdatedAt'
       ];
     }
 
@@ -256,6 +314,53 @@ service cloud.firestore {
              request.resource.data.explicitEmptyFriends == true;
     }
 
+    // Allowed keys on wakeSignals/{signalId}
+    function allowedWakeSignalFields() {
+      return [
+        'type',
+        'targetUserId',
+        'senderUserId',
+        'senderEmail',
+        'senderName',
+        'createdAt',
+        'targetEmail',
+        'targetFriendCode',
+        'senderFriendCode',
+        'ringId',
+        'message',
+        'adminOverride'
+      ];
+    }
+
+    // Required keys on wakeSignals/{signalId}
+    function requiredWakeSignalFields() {
+      return [
+        'type',
+        'targetUserId',
+        'senderUserId',
+        'senderEmail',
+        'senderName',
+        'createdAt'
+      ];
+    }
+
+    // Validate optional nullable adminOverride bool: true restricted to verified Master Admin
+    function isValidAdminOverride(data) {
+      return !('adminOverride' in data) ||
+             data.adminOverride == null ||
+             (data.adminOverride is bool &&
+              (data.adminOverride == false || isMasterAdmin()));
+    }
+
+    // Allowed & required keys on config/runtime
+    function runtimeConfigFields() {
+      return [
+        'fcmWakeRelayEnabled',
+        'mqttSleepIdleMs',
+        'updatedAt'
+      ];
+    }
+
     // ===============================================================
     // Domain Validators (Called on BOTH create and update)
     // ===============================================================
@@ -283,9 +388,11 @@ service cloud.firestore {
              isNonNegativeInt(data, 'subscriptionStartAt') &&
              isNonNegativeInt(data, 'subscriptionExpiresAt') &&
              isValidNumberRange(data, 'monthlyRateUsd', 0, 100000) &&
-             // Optional nullable profile fields
+             // Optional nullable profile & FCM wake fields
              isValidOptionalNullableString(data, 'avatarBase64', 400000) &&
              isValidOptionalNullableString(data, 'statusMessage', 128) &&
+             isValidOptionalNullableString(data, 'fcmToken', 512) &&
+             isValidOptionalNullableNonNegativeInt(data, 'fcmTokenUpdatedAt') &&
              // Collections and strict count consistency
              isValidList(data.friends, 250) &&
              isValidList(data.groups, 100) &&
@@ -298,6 +405,36 @@ service cloud.firestore {
              // Feature-gated optional maps
              isValidVipStealth(data) &&
              isValidClapSettings(data, emailLower);
+    }
+
+    function isValidWakeSignalDoc(data) {
+      return hasOnlyAllowedFields(data, allowedWakeSignalFields()) &&
+             hasRequiredFields(data, requiredWakeSignalFields()) &&
+             // Required signal type & identity fields
+             data.type is string &&
+             data.type in ['RING_PHONE', 'STOP_RING', 'SOS_EMERGENCY', 'WATCH_PING'] &&
+             validStringLength(data, 'targetUserId', 4, 64) &&
+             validStringLength(data, 'senderUserId', 4, 64) &&
+             isValidLowerEmail(data.senderEmail) &&
+             data.senderEmail == request.auth.token.email.lower() &&
+             validStringLength(data, 'senderName', 0, 128) &&
+             isNonNegativeInt(data, 'createdAt') &&
+             // Optional nullable targeting & payload fields
+             isValidOptionalNullableLowerEmail(data, 'targetEmail') &&
+             isValidOptionalNullableString(data, 'targetFriendCode', 32) &&
+             isValidOptionalNullableString(data, 'senderFriendCode', 32) &&
+             isValidOptionalNullableString(data, 'ringId', 128) &&
+             isValidOptionalNullableString(data, 'message', 512) &&
+             // Privilege-gated optional override flag
+             isValidAdminOverride(data);
+    }
+
+    function isValidRuntimeConfigDoc(data) {
+      return hasOnlyAllowedFields(data, runtimeConfigFields()) &&
+             hasRequiredFields(data, runtimeConfigFields()) &&
+             data.fcmWakeRelayEnabled is bool &&
+             isValidIntRange(data, 'mqttSleepIdleMs', 30000, 1800000) &&
+             isNonNegativeInt(data, 'updatedAt');
     }
 
     // ===============================================================
@@ -325,6 +462,37 @@ service cloud.firestore {
                        isValidAccountDoc(request.resource.data, emailLower);
 
       // Delete disabled for all clients (including admin) to prevent accidental data loss
+      allow delete: if false;
+    }
+
+    // Write-only FCM wake push trigger queue consumed & cleaned up by Cloud Functions
+    match /wakeSignals/{signalId} {
+      // Only verified Master Admin may inspect or manually delete queued wake signals
+      allow get, list, delete: if isMasterAdmin();
+
+      // Any authenticated user with email may enqueue a wake signal with strict validation
+      // and senderEmail bound to their auth token (prevents sender spoofing)
+      allow create: if hasAuthEmail() &&
+                       isValidWakeSignalDoc(request.resource.data);
+
+      // Write-once queue: updates are never allowed
+      allow update: if false;
+    }
+
+    // Global runtime feature-flag configuration (non-PII; restricted to config/runtime)
+    match /config/{docId} {
+      // Authenticated clients may fetch config/runtime to check fcmWakeRelayEnabled & sleep timing
+      allow get: if docId == 'runtime' && isAuthenticated();
+
+      // Collection listing restricted to verified Master Admin
+      allow list: if isMasterAdmin();
+
+      // Only verified Master Admin may create or update config/runtime (with full schema validation)
+      allow create, update: if docId == 'runtime' &&
+                               isMasterAdmin() &&
+                               isValidRuntimeConfigDoc(request.resource.data);
+
+      // Delete disabled to prevent accidental removal of live runtime flags
       allow delete: if false;
     }
 

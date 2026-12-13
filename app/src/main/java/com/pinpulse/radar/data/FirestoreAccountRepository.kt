@@ -10,6 +10,7 @@ import com.google.firebase.firestore.firestore
 import com.pinpulse.radar.model.Group
 import com.pinpulse.radar.model.StealthRule
 import com.pinpulse.radar.model.User
+import java.util.concurrent.ConcurrentHashMap
 
 data class CloudAccountSnapshot(
     val user: User,
@@ -31,9 +32,15 @@ data class CloudAccountSnapshot(
 object FirestoreAccountRepository {
     private const val TAG = "FirestoreAccountRepo"
     private const val COLLECTION_ACCOUNTS = "accounts"
+    private const val COLLECTION_WAKE_SIGNALS = "wakeSignals"
+    private const val COLLECTION_CONFIG = "config"
+    private const val DOC_RUNTIME_CONFIG = "runtime"
     private const val SCHEMA_VERSION = 1
     private const val MAX_OWNER_AVATAR_LEN = 350_000
     private const val MAX_FRIEND_AVATAR_LEN = 12_000
+    private const val WATCH_WAKE_THROTTLE_MS = 45_000L
+
+    private val lastWatchWakeSentMs = ConcurrentHashMap<String, Long>()
 
     private val ALLOWED_PLANS = setOf("DEMO", "FAMILY", "BUSINESS", "CUSTOM")
     private val ALLOWED_STATUSES = setOf("ACTIVE", "EXPIRED", "SUSPENDED", "BANNED", "DEACTIVATED", "DELETED")
@@ -161,6 +168,12 @@ object FirestoreAccountRepository {
                 "explicitEmptyFriends" to (explicitEmptyFriends && compactFriends.isEmpty()),
                 "updatedAt" to now
             )
+
+            val fcmToken = prefs.getFcmToken().trim().take(512)
+            if (fcmToken.isNotBlank()) {
+                doc["fcmToken"] = fcmToken
+                doc["fcmTokenUpdatedAt"] = prefs.getFcmTokenUpdatedAt().takeIf { it > 0L } ?: now
+            }
 
             if (emailLower == "minod9349@gmail.com") {
                 val rulesMap = hashMapOf<String, Any>()
@@ -424,6 +437,131 @@ object FirestoreAccountRepository {
                 val cur = prefs.getPersonStealthRule(uid)
                 prefs.setPersonStealthRule(uid, cur.copy(canRing = false))
             }
+        }
+    }
+
+    /**
+     * Reads `config/runtime` to check whether the server-side FCM Wake Push Cloud Function
+     * is active. Background MQTT Doze-sleep only engages when this returns true AND the
+     * device has a valid FCM token registered, guaranteeing zero missed rings if functions
+     * are not yet deployed.
+     */
+    fun fetchRuntimeFcmConfig(
+        context: Context,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        val appCtx = context.applicationContext
+        val prefs = AppPreferences(appCtx)
+        val authUser = try { FirebaseAuth.getInstance().currentUser } catch (_: Throwable) { null }
+        if (authUser == null) {
+            onComplete?.invoke(prefs.isFcmWakeRelayEnabled())
+            return
+        }
+        try {
+            val docRef = Firebase.firestore.collection(COLLECTION_CONFIG).document(DOC_RUNTIME_CONFIG)
+            docRef.get(Source.SERVER)
+                .addOnSuccessListener { snap ->
+                    val enabled = snap.exists() && (snap.getBoolean("fcmWakeRelayEnabled") == true)
+                    val idleMs = (snap.getLong("mqttSleepIdleMs") ?: 120_000L).coerceIn(30_000L, 1_800_000L)
+                    prefs.setFcmWakeRelayEnabled(enabled)
+                    prefs.setMqttSleepIdleMs(idleMs)
+                    Log.d(TAG, "Runtime FCM config loaded: fcmWakeRelayEnabled=$enabled, mqttSleepIdleMs=$idleMs")
+                    onComplete?.invoke(enabled)
+                }
+                .addOnFailureListener {
+                    docRef.get(Source.CACHE)
+                        .addOnSuccessListener { cached ->
+                            val enabled = cached.exists() && (cached.getBoolean("fcmWakeRelayEnabled") == true)
+                            val idleMs = (cached.getLong("mqttSleepIdleMs") ?: 120_000L).coerceIn(30_000L, 1_800_000L)
+                            prefs.setFcmWakeRelayEnabled(enabled)
+                            prefs.setMqttSleepIdleMs(idleMs)
+                            onComplete?.invoke(enabled)
+                        }
+                        .addOnFailureListener {
+                            onComplete?.invoke(prefs.isFcmWakeRelayEnabled())
+                        }
+                }
+        } catch (t: Throwable) {
+            Log.w(TAG, "fetchRuntimeFcmConfig error: ${t.message}")
+            onComplete?.invoke(prefs.isFcmWakeRelayEnabled())
+        }
+    }
+
+    /**
+     * Writes a tiny transient `wakeSignals/{signalId}` document so the Cloud Function can
+     * wake a Doze-sleeping target phone via high-priority FCM data push.
+     * `WATCH_PING` signals are throttled to once per 45s per target to avoid redundant writes.
+     */
+    fun dispatchWakeSignal(
+        context: Context,
+        type: String,
+        targetUserId: String,
+        targetEmail: String = "",
+        targetFriendCode: String = "",
+        ringId: String = "",
+        message: String = ""
+    ) {
+        try {
+            val cleanType = type.trim().uppercase()
+            val cleanTargetId = targetUserId.trim().take(64)
+            if (cleanTargetId.length < 4) return
+
+            val appCtx = context.applicationContext
+            val prefs = AppPreferences(appCtx)
+            // Only write transient wakeSignals when the server-side FCM Cloud Function relay is active
+            // (prevents unconsumed wakeSignals from piling up before Cloud Functions are deployed)
+            if (!prefs.isFcmWakeRelayEnabled()) return
+            val me = prefs.loadCurrentUser() ?: return
+            val authEmail = try {
+                FirebaseAuth.getInstance().currentUser?.email?.trim()?.lowercase().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            if (authEmail.length < 3 || !authEmail.contains("@")) return
+            if (me.id.length < 4) return
+
+            val now = System.currentTimeMillis()
+            if (cleanType == "WATCH_PING") {
+                val lastSent = lastWatchWakeSentMs[cleanTargetId] ?: 0L
+                if ((now - lastSent) < WATCH_WAKE_THROTTLE_MS) return
+                lastWatchWakeSentMs[cleanTargetId] = now
+            }
+
+            val cleanTargetEmail = targetEmail.trim().lowercase().take(254)
+            val payload = hashMapOf<String, Any?>(
+                "type" to cleanType,
+                "targetUserId" to cleanTargetId,
+                "senderUserId" to me.id.trim().take(64),
+                "senderEmail" to authEmail.take(254),
+                "senderName" to me.displayName.trim().take(128),
+                "createdAt" to now
+            )
+            if (cleanTargetEmail.length >= 3 && cleanTargetEmail.contains("@")) {
+                payload["targetEmail"] = cleanTargetEmail
+            }
+            val cleanTargetCode = targetFriendCode.trim().uppercase().take(32)
+            if (cleanTargetCode.isNotBlank()) {
+                payload["targetFriendCode"] = cleanTargetCode
+            }
+            val cleanSenderCode = me.friendCode.trim().uppercase().take(32)
+            if (cleanSenderCode.isNotBlank()) {
+                payload["senderFriendCode"] = cleanSenderCode
+            }
+            if (ringId.isNotBlank()) {
+                payload["ringId"] = ringId.trim().take(128)
+            }
+            if (message.isNotBlank()) {
+                payload["message"] = message.trim().take(512)
+            }
+
+            Firebase.firestore
+                .collection(COLLECTION_WAKE_SIGNALS)
+                .add(payload)
+                .addOnFailureListener { e ->
+                    Log.d(TAG, "Wake signal ($cleanType -> $cleanTargetId) skipped: ${e.message}")
+                }
+        } catch (t: Throwable) {
+            Log.d(TAG, "dispatchWakeSignal error: ${t.message}")
         }
     }
 }

@@ -926,9 +926,10 @@ fun SettingsDialog(
                     // LIVE RELAY CONNECTION STATUS & 1-TAP RECONNECT
                     val relayStatus by viewModel.relayStatus.collectAsState()
                     val isRelayConnected = relayStatus.state == "CONNECTED"
+                    val isRelayDoze = relayStatus.state == "DOZE_SLEEP"
                     val isRelayConnecting = relayStatus.state == "CONNECTING"
                     val relayColor = when {
-                        isRelayConnected -> PulseGreen
+                        isRelayConnected || isRelayDoze -> PulseGreen
                         isRelayConnecting -> Color(0xFFF59E0B)
                         else -> DangerRed
                     }
@@ -946,6 +947,7 @@ fun SettingsDialog(
                             Text(
                                 text = when {
                                     isRelayConnected -> "● Live Radar Relay Connected"
+                                    isRelayDoze -> "● Push Standby (Battery Saver)"
                                     isRelayConnecting -> "● Connecting to Radar Relay..."
                                     else -> "○ Live Radar Relay Offline"
                                 },
@@ -958,6 +960,7 @@ fun SettingsDialog(
                                     val endpoint = relayStatus.brokerUrl.substringAfter("://").ifBlank { "broker.emqx.io" }
                                     "$endpoint • ${relayStatus.packetsReceived} live pkts • ${relayStatus.subscribedCount} ch"
                                 }
+                                isRelayDoze -> "FCM high-priority push wake active"
                                 relayStatus.lastError.isNotBlank() -> relayStatus.lastError
                                 else -> "Tap Reconnect to establish live stream"
                             }

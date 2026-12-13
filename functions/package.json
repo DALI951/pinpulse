@@ -1,0 +1,12 @@
+{
+  "name": "pinpulse-functions",
+  "description": "Cloud Functions for PinPulse FCM High-Priority Wake Push Relay",
+  "main": "index.js",
+  "engines": {
+    "node": "20"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.1",
+    "firebase-functions": "^6.2.0"
+  }
+}

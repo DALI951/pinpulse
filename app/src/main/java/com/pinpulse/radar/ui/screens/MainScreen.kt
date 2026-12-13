@@ -416,17 +416,18 @@ fun MainScreen(
 
             // Live Relay Disconnected Banner (only shown if disconnected for >6s so startup never flashes)
             var showRelayOfflineBanner by remember { mutableStateOf(false) }
+            val isRelayHealthy = relayStatus.state == "CONNECTED" || relayStatus.state == "DOZE_SLEEP"
             LaunchedEffect(relayStatus.state) {
-                if (relayStatus.state == "CONNECTED") {
+                if (isRelayHealthy) {
                     showRelayOfflineBanner = false
                 } else {
                     kotlinx.coroutines.delay(6_000L)
-                    if (relayStatus.state != "CONNECTED") {
+                    if (relayStatus.state != "CONNECTED" && relayStatus.state != "DOZE_SLEEP") {
                         showRelayOfflineBanner = true
                     }
                 }
             }
-            if (showRelayOfflineBanner && relayStatus.state != "CONNECTED") {
+            if (showRelayOfflineBanner && !isRelayHealthy) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()

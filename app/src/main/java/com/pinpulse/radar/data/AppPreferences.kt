@@ -420,6 +420,40 @@ class AppPreferences(context: Context) {
         prefs.edit().putString("ring_policy", policy.uppercase()).apply()
     }
 
+    // --- FCM Wake Push & Background Doze Sleep Preferences ---
+
+    fun getFcmToken(): String {
+        return prefs.getString("fcm_token", "") ?: ""
+    }
+
+    fun setFcmToken(token: String) {
+        val clean = token.trim().take(512)
+        prefs.edit()
+            .putString("fcm_token", clean)
+            .putLong("fcm_token_updated_at", if (clean.isNotBlank()) System.currentTimeMillis() else 0L)
+            .apply()
+    }
+
+    fun getFcmTokenUpdatedAt(): Long {
+        return prefs.getLong("fcm_token_updated_at", 0L).coerceAtLeast(0L)
+    }
+
+    fun isFcmWakeRelayEnabled(): Boolean {
+        return prefs.getBoolean("fcm_wake_relay_enabled", false)
+    }
+
+    fun setFcmWakeRelayEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("fcm_wake_relay_enabled", enabled).apply()
+    }
+
+    fun getMqttSleepIdleMs(): Long {
+        return prefs.getLong("mqtt_sleep_idle_ms", 120_000L).coerceIn(30_000L, 1_800_000L)
+    }
+
+    fun setMqttSleepIdleMs(ms: Long) {
+        prefs.edit().putLong("mqtt_sleep_idle_ms", ms.coerceIn(30_000L, 1_800_000L)).apply()
+    }
+
     // --- Clap-to-Ring Always-On Microphone Feature (ayoubadala9@gmail.com) ---
 
     fun isClapToRingEnabled(): Boolean {

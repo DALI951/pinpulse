@@ -98,6 +98,10 @@ class LocationTrackingService : Service() {
         var lastWatchTimestamp: Long = 0L
             private set
 
+        fun isLiveActiveMode(): Boolean {
+            return activeInstance?.currentTrackingMode == TrackingMode.LIVE_ACTIVE
+        }
+
         fun onViewerWatching() {
             val wasStandby = activeInstance?.currentTrackingMode != TrackingMode.LIVE_ACTIVE
             lastWatchTimestamp = System.currentTimeMillis()
@@ -555,7 +559,9 @@ class LocationTrackingService : Service() {
 
     fun pokeFromExternalTrigger() {
         scheduleWatchdogAlarm(this, WATCHDOG_INTERVAL_MS, exact = false)
-        realtimeService.ensureConnected()
+        if (!realtimeService.isInDozeSleep() || currentTrackingMode == TrackingMode.LIVE_ACTIVE) {
+            realtimeService.ensureConnected()
+        }
         if (!isListenersRegistered && hasLocationPermission(this)) {
             requestLocationUpdates()
         }
@@ -754,7 +760,10 @@ class LocationTrackingService : Service() {
                     try {
                         val user = prefs.loadCurrentUser()
                         if (user != null) {
-                            realtimeService.ensureConnected(user)
+                            val isLiveBeforeCheck = (currentTrackingMode == TrackingMode.LIVE_ACTIVE)
+                            if (isLiveBeforeCheck || !realtimeService.isInDozeSleep()) {
+                                realtimeService.ensureConnected(user)
+                            }
 
                             val statusUpper = user.accountStatus.uppercase()
                             if (statusUpper != "BANNED" && statusUpper != "DEACTIVATED" && statusUpper != "DELETED") {
@@ -784,7 +793,10 @@ class LocationTrackingService : Service() {
                                     STANDBY_HEARTBEAT_MS // 5 minutes in low-power standby mode
                                 }
 
-                                if ((nowElapsed - lastHeartbeatBroadcastRealtime) >= broadcastIntervalMs) {
+                                // In FCM Doze-sleep standby, skip redundant idle heartbeats so radio stays asleep
+                                // (significant movement >150m or incoming FCM WATCH_PING wakes & publishes immediately)
+                                val allowHeartbeatPublish = isLiveMode || !realtimeService.isInDozeSleep()
+                                if (allowHeartbeatPublish && (nowElapsed - lastHeartbeatBroadcastRealtime) >= broadcastIntervalMs) {
                                     lastHeartbeatBroadcastRealtime = nowElapsed
                                     if (user.latitude != 0.0 || user.longitude != 0.0) {
                                         val (batteryPct, isCharging) = getBatteryInfo(this@LocationTrackingService)

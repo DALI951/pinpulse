@@ -13,6 +13,7 @@ import androidx.lifecycle.viewModelScope
 import com.google.gson.Gson
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.messaging.FirebaseMessaging
 import com.pinpulse.radar.data.AppPreferences
 import com.pinpulse.radar.data.FirestoreAccountRepository
 import com.pinpulse.radar.data.RealtimeService
@@ -456,6 +457,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (activeUser.email.isNotBlank()) {
                 restoreFromFirestore(activeUser.email)
             }
+            registerFcmTokenAndConfig()
             LocationTrackingService.start(app)
         }
     }
@@ -1266,8 +1268,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Reset wipe-guard on fresh login (when no local friends/groups exist yet) and immediately fetch durable Firestore backup
         initialCloudRestoreCompleted = prefs.loadFriends().isNotEmpty() || prefs.loadGroups().isNotEmpty()
         restoreFromFirestore(email)
+        registerFcmTokenAndConfig()
 
         LocationTrackingService.start(app)
+    }
+
+    fun registerFcmTokenAndConfig() {
+        try {
+            FirestoreAccountRepository.fetchRuntimeFcmConfig(app) { enabled ->
+                if (enabled && !isForegroundActive) {
+                    realtime.scheduleIdleDozeSleepCheck()
+                }
+            }
+            FirebaseMessaging.getInstance().token
+                .addOnSuccessListener { token ->
+                    val clean = token?.trim().orEmpty()
+                    if (clean.isNotBlank()) {
+                        val prev = prefs.getFcmToken()
+                        prefs.setFcmToken(clean)
+                        if (clean != prev) {
+                            syncCloudBackup()
+                        }
+                    }
+                }
+                .addOnFailureListener { e ->
+                    Log.w("MainViewModel", "FCM token fetch failed: ${e.message}")
+                }
+        } catch (t: Throwable) {
+            Log.w("MainViewModel", "FCM init skipped: ${t.message}")
+        }
     }
 
     fun isSystemGpsEnabled(): Boolean {
@@ -1803,6 +1832,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     callerName = "🆘 SOS EMERGENCY: ${me.displayName}",
                     targetEmail = cleanEmail
                 )
+                if (cleanId.isNotBlank()) {
+                    FirestoreAccountRepository.dispatchWakeSignal(
+                        context = app,
+                        type = "SOS_EMERGENCY",
+                        targetUserId = cleanId,
+                        targetEmail = cleanEmail,
+                        targetFriendCode = cleanCode,
+                        ringId = sosAlert.id,
+                        message = sosMessage
+                    )
+                }
             }
         }
 
@@ -1819,6 +1859,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     targetFriendCode = memberCode,
                     callerName = "🆘 SOS EMERGENCY: ${me.displayName}",
                     targetEmail = resolved.email
+                )
+                FirestoreAccountRepository.dispatchWakeSignal(
+                    context = app,
+                    type = "SOS_EMERGENCY",
+                    targetUserId = cleanMid,
+                    targetEmail = resolved.email,
+                    targetFriendCode = memberCode,
+                    ringId = sosAlert.id,
+                    message = sosMessage
                 )
             }
         }
@@ -2471,8 +2520,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setForegroundActive(active: Boolean) {
         isForegroundActive = active
+        realtime.setAppForeground(active)
         if (active) {
-            realtime.onAppResumed(currentUser.value ?: prefs.loadCurrentUser())
             sendWatchPings()
         }
     }
@@ -2493,6 +2542,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         currentFriends.forEach { f ->
             if (f.id.isNotBlank()) {
                 realtime.publishWatchPing(f.id)
+                FirestoreAccountRepository.dispatchWakeSignal(
+                    context = app,
+                    type = "WATCH_PING",
+                    targetUserId = f.id,
+                    targetEmail = f.email,
+                    targetFriendCode = f.friendCode
+                )
             }
         }
     }

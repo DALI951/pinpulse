@@ -79,10 +79,23 @@ class RealtimeService private constructor(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectMutex = Mutex()
     private val reconnectLoopLock = Any()
+    private val sleepLock = Any()
     private val isConnecting = AtomicBoolean(false)
 
     @Volatile
     private var reconnectJob: Job? = null
+
+    @Volatile
+    private var idleSleepJob: Job? = null
+
+    @Volatile
+    private var isAppInForeground: Boolean = false
+
+    @Volatile
+    private var isDozeSleeping: Boolean = false
+
+    @Volatile
+    private var wakeUntilRealtime: Long = 0L
 
     @Volatile
     private var client: MqttClient? = null
@@ -166,6 +179,7 @@ class RealtimeService private constructor(private val context: Context) {
                 .build()
             cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    if (isDozeSleeping && !isAppInForeground) return
                     val user = currentUser ?: AppPreferences(context).loadCurrentUser()
                     if (user != null) {
                         Log.d(TAG, "Network available — ensuring MQTT connection is active")
@@ -180,12 +194,100 @@ class RealtimeService private constructor(private val context: Context) {
 
     fun isConnected(): Boolean = client?.isConnected == true
 
+    fun isInDozeSleep(): Boolean = isDozeSleeping
+
+    fun setAppForeground(inForeground: Boolean) {
+        isAppInForeground = inForeground
+        if (inForeground) {
+            synchronized(sleepLock) {
+                idleSleepJob?.cancel()
+                idleSleepJob = null
+            }
+            isDozeSleeping = false
+            onAppResumed(currentUser ?: AppPreferences(context).loadCurrentUser())
+        } else {
+            scheduleIdleDozeSleepCheck()
+        }
+    }
+
+    fun wakeForLiveSession(durationMs: Long = 90_000L) {
+        val targetUntil = SystemClock.elapsedRealtime() + durationMs
+        if (targetUntil > wakeUntilRealtime) {
+            wakeUntilRealtime = targetUntil
+        }
+        synchronized(sleepLock) {
+            idleSleepJob?.cancel()
+            idleSleepJob = null
+        }
+        isDozeSleeping = false
+        val u = currentUser ?: AppPreferences(context).loadCurrentUser()
+        if (u != null) {
+            ensureConnected(u, resetBackoff = true, allowWakeFromDoze = true)
+        }
+        if (!isAppInForeground) {
+            scheduleIdleDozeSleepCheck(delayMs = durationMs + 10_000L)
+        }
+    }
+
+    fun scheduleIdleDozeSleepCheck(delayMs: Long? = null) {
+        val prefs = AppPreferences(context)
+        if (!prefs.isFcmWakeRelayEnabled() || prefs.getFcmToken().isBlank()) return
+        val effectiveDelay = (delayMs ?: prefs.getMqttSleepIdleMs()).coerceIn(15_000L, 1_800_000L)
+        synchronized(sleepLock) {
+            idleSleepJob?.cancel()
+            idleSleepJob = scope.launch {
+                delay(effectiveDelay)
+                enterDozeSleepIfEligible()
+            }
+        }
+    }
+
+    private fun enterDozeSleepIfEligible() {
+        if (isAppInForeground) return
+        val prefs = AppPreferences(context)
+        if (!prefs.isFcmWakeRelayEnabled() || prefs.getFcmToken().isBlank()) return
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (nowElapsed < wakeUntilRealtime) {
+            scheduleIdleDozeSleepCheck(delayMs = (wakeUntilRealtime - nowElapsed) + 5_000L)
+            return
+        }
+        if (com.pinpulse.radar.util.SirenHelper.isCurrentlyPlaying()) {
+            scheduleIdleDozeSleepCheck(delayMs = 60_000L)
+            return
+        }
+        if (com.pinpulse.radar.service.LocationTrackingService.isLiveActiveMode()) {
+            scheduleIdleDozeSleepCheck(delayMs = 60_000L)
+            return
+        }
+
+        Log.i(TAG, "Entering FCM Push Doze-Sleep: pausing idle MQTT socket to maximize battery")
+        isDozeSleeping = true
+        synchronized(reconnectLoopLock) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+        }
+        scope.launch {
+            connectMutex.withLock {
+                if (isDozeSleeping && !isAppInForeground) {
+                    closeStaleClientLocked()
+                    _relayStatus.value = _relayStatus.value.copy(
+                        state = "DOZE_SLEEP",
+                        lastError = "",
+                        subscribedCount = 0
+                    )
+                }
+            }
+        }
+    }
+
     fun connect(user: User) {
+        isDozeSleeping = false
         currentUser = user
         startOrKickReconnectLoop(user, forceResubscribe = true, forceResetClient = false, resetBackoff = true)
     }
 
     fun forceReconnect(user: User? = currentUser) {
+        isDozeSleeping = false
         val targetUser = user ?: currentUser ?: AppPreferences(context).loadCurrentUser() ?: return
         currentUser = targetUser
         Log.d(TAG, "Force-reconnecting MQTT relay for ${targetUser.id}")
@@ -193,12 +295,13 @@ class RealtimeService private constructor(private val context: Context) {
     }
 
     fun onAppResumed(user: User? = currentUser) {
+        isDozeSleeping = false
         val targetUser = user ?: currentUser ?: AppPreferences(context).loadCurrentUser() ?: return
         currentUser = targetUser
         val activeClient = client
         val nowElapsed = SystemClock.elapsedRealtime()
         if (activeClient?.isConnected != true) {
-            ensureConnected(targetUser, resetBackoff = true)
+            ensureConnected(targetUser, resetBackoff = true, allowWakeFromDoze = true)
             return
         }
         val sinceConnected = if (lastConnectedRealtime > 0L) nowElapsed - lastConnectedRealtime else 0L
@@ -230,6 +333,11 @@ class RealtimeService private constructor(private val context: Context) {
         connectedUserId = ""
         connectedFriendCode = ""
         consecutiveFailures = 0
+        isDozeSleeping = false
+        synchronized(sleepLock) {
+            idleSleepJob?.cancel()
+            idleSleepJob = null
+        }
         synchronized(reconnectLoopLock) {
             reconnectJob?.cancel()
             reconnectJob = null
@@ -248,7 +356,11 @@ class RealtimeService private constructor(private val context: Context) {
         }
     }
 
-    fun ensureConnected(user: User? = currentUser, resetBackoff: Boolean = false) {
+    fun ensureConnected(user: User? = currentUser, resetBackoff: Boolean = false, allowWakeFromDoze: Boolean = false) {
+        if (isDozeSleeping && !allowWakeFromDoze) return
+        if (allowWakeFromDoze) {
+            isDozeSleeping = false
+        }
         val targetUser = user ?: currentUser ?: AppPreferences(context).loadCurrentUser() ?: return
         currentUser = targetUser
         val activeClient = client
@@ -336,6 +448,7 @@ class RealtimeService private constructor(private val context: Context) {
                     closeStaleClientLocked()
                 }
             }
+            if (isDozeSleeping && !isAppInForeground) return@launch
             val activeUser = currentUser ?: AppPreferences(context).loadCurrentUser()
             if (activeUser != null) {
                 startOrKickReconnectLoop(activeUser, forceResubscribe = true, forceResetClient = false, resetBackoff = false)
@@ -513,6 +626,10 @@ class RealtimeService private constructor(private val context: Context) {
             override fun connectionLost(cause: Throwable?) {
                 if (client !== ownerClient) {
                     Log.d(TAG, "Ignored connectionLost from retired MQTT client")
+                    return
+                }
+                if (isDozeSleeping && !isAppInForeground) {
+                    Log.d(TAG, "Ignoring connectionLost while in FCM Doze-Sleep")
                     return
                 }
                 val errMsg = cause?.message ?: "Connection lost"
@@ -778,7 +895,10 @@ class RealtimeService private constructor(private val context: Context) {
     private suspend fun ensureConnectedForPublish(waitForConnectMs: Long = 8_000L): MqttClient? {
         client?.takeIf { it.isConnected }?.let { return it }
         val u = currentUser ?: AppPreferences(context).loadCurrentUser() ?: return null
-        ensureConnected(u, resetBackoff = false)
+        ensureConnected(u, resetBackoff = false, allowWakeFromDoze = true)
+        if (!isAppInForeground) {
+            scheduleIdleDozeSleepCheck()
+        }
         if (waitForConnectMs <= 0L) {
             return client?.takeIf { it.isConnected }
         }
@@ -1023,6 +1143,16 @@ class RealtimeService private constructor(private val context: Context) {
             return
         }
 
+        // Dispatch high-priority FCM wake signal in parallel with MQTT (same ringId for exact dedup!)
+        FirestoreAccountRepository.dispatchWakeSignal(
+            context = context,
+            type = "RING_PHONE",
+            targetUserId = targetUserId,
+            targetEmail = targetEmail,
+            targetFriendCode = targetFriendCode,
+            ringId = ringId
+        )
+
         scope.launch {
             val activeClient = ensureConnectedForPublish()
             if (activeClient == null) {
@@ -1074,6 +1204,16 @@ class RealtimeService private constructor(private val context: Context) {
             onResult?.invoke(false)
             return
         }
+
+        // Dispatch high-priority FCM STOP_RING wake signal in parallel with MQTT
+        FirestoreAccountRepository.dispatchWakeSignal(
+            context = context,
+            type = "STOP_RING",
+            targetUserId = targetUserId,
+            targetEmail = targetEmail,
+            targetFriendCode = targetFriendCode,
+            ringId = stopId
+        )
 
         scope.launch {
             val activeClient = ensureConnectedForPublish()
@@ -1206,6 +1346,162 @@ class RealtimeService private constructor(private val context: Context) {
 
         if (shouldTriggerRing) {
             com.pinpulse.radar.util.SirenHelper.ring(context, caller)
+        }
+    }
+
+    /**
+     * Unified entry point for FCM high-priority RING_PHONE push messages.
+     * Reuses the exact same caller allow/block guard, 45s TTL, and ringId dedup as MQTT.
+     */
+    fun handleExternalRingPush(
+        ringId: String,
+        callerId: String,
+        callerName: String,
+        callerCode: String,
+        callerEmail: String,
+        timestamp: Long,
+        isAdminOverride: Boolean = false
+    ) {
+        val displayCaller = callerName.trim().ifBlank { "A friend" }
+        val appPrefs = AppPreferences(context)
+        val me = currentUser ?: appPrefs.loadCurrentUser()
+        if (!isAdminOverride && AppPreferences.canControlIncomingRings(me?.email)) {
+            if (!appPrefs.isUserAllowedToRing(callerId, callerCode, callerEmail, displayCaller)) {
+                Log.d(TAG, "FCM RING_PHONE silently dropped from blocked/unallowed caller: $displayCaller ($callerId)")
+                return
+            }
+        }
+
+        val now = System.currentTimeMillis()
+        if (timestamp > 0L && kotlin.math.abs(now - timestamp) > PENDING_RING_TTL_MS) {
+            Log.d(TAG, "Ignored expired FCM RING_PHONE (ts=$timestamp, now=$now)")
+            return
+        }
+
+        val shouldTrigger = synchronized(ringDedupLock) {
+            val withinPostStopGuard = (now - lastStopRingTime) < 2500L &&
+                (timestamp <= 0L || timestamp <= lastStopRingTime)
+            if (ringId.isNotBlank()) {
+                if (handledRingIds.contains(ringId) || withinPostStopGuard) {
+                    false
+                } else {
+                    handledRingIds.add(ringId)
+                    pruneBoundedSet(handledRingIds)
+                    lastIncomingRingTime = now
+                    true
+                }
+            } else {
+                if (withinPostStopGuard || (now - lastIncomingRingTime) < 3000L) {
+                    false
+                } else {
+                    lastIncomingRingTime = now
+                    true
+                }
+            }
+        }
+        if (shouldTrigger) {
+            com.pinpulse.radar.util.SirenHelper.ring(context, displayCaller)
+        }
+    }
+
+    /**
+     * Unified entry point for FCM high-priority STOP_RING push messages.
+     */
+    fun handleExternalStopPush(ringId: String, callerName: String) {
+        val displayCaller = callerName.trim().ifBlank { "A friend" }
+        val now = System.currentTimeMillis()
+        val shouldEmitStopAlert: Boolean
+        synchronized(ringDedupLock) {
+            lastStopRingTime = now
+            if (ringId.isNotBlank() && !handledRingIds.add(ringId)) {
+                shouldEmitStopAlert = false
+            } else if (now - lastStopAlertEmittedTime < 2500L) {
+                shouldEmitStopAlert = false
+            } else {
+                lastStopAlertEmittedTime = now
+                shouldEmitStopAlert = true
+            }
+            pruneBoundedSet(handledRingIds)
+        }
+        com.pinpulse.radar.util.SirenHelper.stop(context)
+        if (isConnected()) {
+            clearOwnPendingRingTopics()
+        }
+        if (shouldEmitStopAlert) {
+            scope.launch {
+                _alerts.emit(
+                    AlertMessage(
+                        senderId = "system",
+                        senderName = displayCaller,
+                        type = "SIREN_STOPPED_REMOTELY",
+                        message = "🛑 Alarm silenced remotely by $displayCaller."
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * Unified entry point for FCM high-priority SOS_EMERGENCY push messages.
+     */
+    fun handleExternalSosPush(
+        alertId: String,
+        senderId: String,
+        senderName: String,
+        senderCode: String,
+        senderEmail: String,
+        message: String,
+        timestamp: Long
+    ) {
+        val appPrefs = AppPreferences(context)
+        val me = currentUser ?: appPrefs.loadCurrentUser()
+        if (senderId.isNotBlank() && senderId == me?.id) return
+
+        val now = System.currentTimeMillis()
+        if (timestamp > 0L && (now - timestamp) > 60_000L) return
+
+        if (alertId.isNotBlank()) {
+            val isDup = synchronized(ringDedupLock) {
+                val added = handledSosAlertIds.add(alertId)
+                pruneBoundedSet(handledSosAlertIds)
+                !added
+            }
+            if (isDup) return
+        }
+
+        val hasRingGuard = AppPreferences.canControlIncomingRings(me?.email)
+        val ringAllowed = !hasRingGuard || appPrefs.isUserAllowedToRing(senderId, senderCode, senderEmail, senderName)
+        val isFriendOrGroup = appPrefs.loadFriends().any {
+            it.id == senderId || (it.friendCode.isNotBlank() && it.friendCode.equals(senderCode, ignoreCase = true))
+        } || appPrefs.loadGroups().any { it.memberIds.contains(senderId) }
+
+        if (isFriendOrGroup && ringAllowed) {
+            val canRing = synchronized(ringDedupLock) {
+                val postStopBlocked = (now - lastStopRingTime) < 2500L &&
+                    (timestamp <= 0L || timestamp <= lastStopRingTime)
+                if (postStopBlocked || (now - lastIncomingRingTime) < 3000L) {
+                    false
+                } else {
+                    lastIncomingRingTime = now
+                    true
+                }
+            }
+            if (canRing) {
+                com.pinpulse.radar.util.SirenHelper.ring(context, "🆘 SOS EMERGENCY: $senderName")
+            }
+        }
+
+        scope.launch {
+            _alerts.emit(
+                AlertMessage(
+                    id = alertId.ifBlank { java.util.UUID.randomUUID().toString() },
+                    senderId = senderId,
+                    senderName = senderName,
+                    type = "SOS_EMERGENCY",
+                    message = message,
+                    timestamp = timestamp
+                )
+            )
         }
     }
 
