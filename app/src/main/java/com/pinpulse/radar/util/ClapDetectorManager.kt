@@ -101,6 +101,22 @@ object ClapDetectorManager {
     @Volatile
     private var listenerJob: Job? = null
 
+    // Cached config fields updated in refresh() so the 16ms audio loop NEVER instantiates AppPreferences or Gson!
+    @Volatile
+    private var cachedEligible: Boolean = false
+
+    @Volatile
+    private var cachedEnabled: Boolean = false
+
+    @Volatile
+    private var cachedHasMicPerm: Boolean = false
+
+    @Volatile
+    private var cachedSensitivity: String = "MEDIUM"
+
+    @Volatile
+    private var cachedRequiredClaps: Int = 2
+
     private val _status = MutableStateFlow(ClapDetectorStatus())
     val status: StateFlow<ClapDetectorStatus> = _status.asStateFlow()
 
@@ -112,11 +128,18 @@ object ClapDetectorManager {
     }
 
     fun shouldListen(context: Context): Boolean {
-        val prefs = AppPreferences(context.applicationContext)
-        val user = prefs.loadCurrentUser() ?: return false
-        if (!AppPreferences.isClapToRingEligible(user.email)) return false
-        if (!prefs.isClapToRingEnabled()) return false
-        return hasMicrophonePermission(context.applicationContext)
+        val appCtx = context.applicationContext
+        val prefs = AppPreferences(appCtx)
+        val user = prefs.loadCurrentUser()
+        val eligible = AppPreferences.isClapToRingEligible(user?.email)
+        val enabled = prefs.isClapToRingEnabled()
+        val hasPerm = hasMicrophonePermission(appCtx)
+        cachedEligible = eligible
+        cachedEnabled = enabled
+        cachedHasMicPerm = hasPerm
+        cachedSensitivity = prefs.getClapSensitivity()
+        cachedRequiredClaps = prefs.getClapRequiredCount()
+        return eligible && enabled && hasPerm
     }
 
     fun refresh(context: Context) {
@@ -128,6 +151,12 @@ object ClapDetectorManager {
         val hasPerm = hasMicrophonePermission(appCtx)
         val sensitivity = prefs.getClapSensitivity()
         val requiredClaps = prefs.getClapRequiredCount()
+
+        cachedEligible = eligible
+        cachedEnabled = enabled
+        cachedHasMicPerm = hasPerm
+        cachedSensitivity = sensitivity
+        cachedRequiredClaps = requiredClaps
 
         if (!eligible || !enabled) {
             stop()
@@ -302,7 +331,6 @@ object ClapDetectorManager {
 
     @SuppressLint("MissingPermission")
     private suspend fun CoroutineScope.runDetectionLoop(appContext: Context) {
-        val prefs = AppPreferences(appContext)
         val minBufBytes = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -371,8 +399,17 @@ object ClapDetectorManager {
                 // Pre-burst history: ensure environment wasn't already loud/speaking right before spike
                 val recentClapBand = DoubleArray(4) { 180.0 }
                 var recentIdx = 0
+                var quietFftSkipCounter = 0
+                var permCheckCounter = 0
 
-                while (isActive && shouldListen(appContext)) {
+                while (isActive && cachedEligible && cachedEnabled && cachedHasMicPerm) {
+                    // Lightweight permission sanity check once every ~8s (500 frames), zero SharedPreferences/Gson in hot loop
+                    if (++permCheckCounter >= 500) {
+                        permCheckCounter = 0
+                        cachedHasMicPerm = hasMicrophonePermission(appContext)
+                        if (!cachedHasMicPerm) break
+                    }
+
                     val readCount = audioRecord.read(frameBuffer, 0, frameBuffer.size)
                     if (readCount <= 0) {
                         consecutiveReadErrors++
@@ -403,7 +440,16 @@ object ClapDetectorManager {
                         continue
                     }
 
-                    // Remove DC offset and compute peak + RMS
+                    val prof = profileFor(cachedSensitivity)
+                    val requiredClaps = cachedRequiredClaps
+
+                    // Expire pending clap chain if gap exceeded
+                    if (clapCount > 0 && (now - lastClapAtMs) > MAX_CLAP_GAP_MS) {
+                        clapCount = 0
+                        _status.value = _status.value.copy(pendingClapCount = 0)
+                    }
+
+                    // Remove DC offset and compute peak + RMS first (ultra-cheap time-domain pre-gate)
                     var mean = 0.0
                     for (i in 0 until FFT_SIZE) {
                         mean += frameBuffer[i].toDouble()
@@ -417,6 +463,25 @@ object ClapDetectorManager {
                         val a = abs(centered)
                         if (a > peak) peak = a
                         sumSq += centered * centered
+                    }
+
+                    val inWarmup = (now - sessionStartedAt) < WARMUP_MS
+                    val inCooldown = (now - lastSirenEndedAt) < POST_SIREN_QUIET_MS ||
+                        (now - lastTriggerAtMs) < TRIGGER_COOLDOWN_MS
+
+                    // Skip 256-pt FFT on quiet ambient frames (~90% CPU reduction during silence),
+                    // running a calibration FFT every 12th quiet frame (~5 Hz) to track background noise floor.
+                    val needsFft = inBurst || inWarmup || inCooldown ||
+                        peak >= (prof.minPeak * 0.45) ||
+                        (++quietFftSkipCounter >= 12)
+                    if (!needsFft) {
+                        quietFramesSinceLastBurst = (quietFramesSinceLastBurst + 1).coerceAtMost(1000)
+                        continue
+                    }
+                    quietFftSkipCounter = 0
+
+                    for (i in 0 until FFT_SIZE) {
+                        val centered = frameBuffer[i].toDouble() - mean
                         fftReal[i] = centered * hannWindow[i]
                         fftImag[i] = 0.0
                     }
@@ -453,9 +518,6 @@ object ClapDetectorManager {
                     val hissDensity = sqrt(hissPower / (HISS_BIN_END - HISS_BIN_START + 1))
 
                     // Warmup / post-siren / post-trigger cooldown: only calibrate background floor
-                    val inWarmup = (now - sessionStartedAt) < WARMUP_MS
-                    val inCooldown = (now - lastSirenEndedAt) < POST_SIREN_QUIET_MS ||
-                        (now - lastTriggerAtMs) < TRIGGER_COOLDOWN_MS
                     if (inWarmup || inCooldown) {
                         clapBandFloor = (clapBandFloor * 0.85 + clapBandRms * 0.15).coerceIn(45.0, 1_800.0)
                         recentClapBand[recentIdx] = clapBandRms
@@ -466,15 +528,6 @@ object ClapDetectorManager {
                             _status.value = _status.value.copy(pendingClapCount = 0)
                         }
                         continue
-                    }
-
-                    val prof = profileFor(prefs.getClapSensitivity())
-                    val requiredClaps = prefs.getClapRequiredCount()
-
-                    // Expire pending clap chain if gap exceeded
-                    if (clapCount > 0 && (now - lastClapAtMs) > MAX_CLAP_GAP_MS) {
-                        clapCount = 0
-                        _status.value = _status.value.copy(pendingClapCount = 0)
                     }
 
                     // Dynamic threshold based on calm background floor

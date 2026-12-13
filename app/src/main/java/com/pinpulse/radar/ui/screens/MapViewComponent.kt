@@ -16,6 +16,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.text.TextPaint
 import android.text.TextUtils
+import android.util.LruCache
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -34,6 +35,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.pinpulse.radar.model.TrailPoint
 import com.pinpulse.radar.model.User
 import com.pinpulse.radar.util.ImageHelper
+import kotlinx.coroutines.delay
 import org.osmdroid.config.Configuration
 import org.osmdroid.events.MapEventsReceiver
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
@@ -117,7 +119,17 @@ fun MapViewComponent(
 
     val currentOnAvatarClick by rememberUpdatedState(onAvatarClick)
     var mapMotionTick by remember { mutableStateOf(0) }
+    var debouncedMotionTick by remember { mutableStateOf(0) }
     val currentOnMapClick by rememberUpdatedState(onMapClick)
+    val currentNearbyMode by rememberUpdatedState(nearbyMarkerMode)
+    val currentUserCount by rememberUpdatedState(visibleUsers.size)
+
+    // Debounce pan/zoom spider-ring recalculations so smooth gestures don't rebuild overlays 60x/sec
+    LaunchedEffect(mapMotionTick) {
+        if (mapMotionTick == 0) return@LaunchedEffect
+        delay(120L)
+        debouncedMotionTick = mapMotionTick
+    }
 
     // Manage native MapView lifecycle
     DisposableEffect(lifecycleOwner) {
@@ -163,11 +175,15 @@ fun MapViewComponent(
 
                 addMapListener(object : MapListener {
                     override fun onScroll(event: ScrollEvent?): Boolean {
-                        mapMotionTick++
+                        if (currentNearbyMode.equals("SPREAD", ignoreCase = true) && currentUserCount > 1) {
+                            mapMotionTick++
+                        }
                         return false
                     }
                     override fun onZoom(event: ZoomEvent?): Boolean {
-                        mapMotionTick++
+                        if (currentNearbyMode.equals("SPREAD", ignoreCase = true) && currentUserCount > 1) {
+                            mapMotionTick++
+                        }
                         return false
                     }
                 })
@@ -194,7 +210,7 @@ fun MapViewComponent(
     }
 
     // Sync native user markers and 15-minute movement trails
-    LaunchedEffect(mapViewRef, visibleUsers, currentUserId, selfMarkerMode, nearbyMarkerMode, userTrails, selectedPersonId, mapMotionTick) {
+    LaunchedEffect(mapViewRef, visibleUsers, currentUserId, selfMarkerMode, nearbyMarkerMode, userTrails, selectedPersonId, debouncedMotionTick) {
         val mapView = mapViewRef ?: return@LaunchedEffect
         val density = context.resources.displayMetrics.density
         val now = System.currentTimeMillis()
@@ -293,6 +309,7 @@ fun MapViewComponent(
                     context.resources,
                     createMarkerBitmap(
                         context = context,
+                        userId = user.id,
                         name = user.displayName,
                         avatarBase64 = user.avatarBase64,
                         statusMessage = user.statusMessage,
@@ -468,8 +485,12 @@ fun MapViewComponent(
     }
 }
 
+private val markerBitmapCache = LruCache<String, Bitmap>(48)
+
 private fun createBreadcrumbDotBitmap(context: Context, isSelf: Boolean): Bitmap {
     val density = context.resources.displayMetrics.density
+    val cacheKey = "crumb_${isSelf}_${(density * 10).toInt()}"
+    markerBitmapCache.get(cacheKey)?.let { if (!it.isRecycled) return it }
     val size = (10 * density).toInt().coerceAtLeast(1)
     val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)
@@ -485,11 +506,14 @@ private fun createBreadcrumbDotBitmap(context: Context, isSelf: Boolean): Bitmap
     paint.strokeWidth = 1.2f * density
     canvas.drawCircle(center, center, 3.2f * density, paint)
 
+    markerBitmapCache.put(cacheKey, bitmap)
     return bitmap
 }
 
 private fun createSelfDotBitmap(context: Context, isLive: Boolean): Bitmap {
     val density = context.resources.displayMetrics.density
+    val cacheKey = "selfdot_${isLive}_${(density * 10).toInt()}"
+    markerBitmapCache.get(cacheKey)?.let { if (!it.isRecycled) return it }
     val size = (24 * density).toInt().coerceAtLeast(1)
     val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)
@@ -512,11 +536,13 @@ private fun createSelfDotBitmap(context: Context, isLive: Boolean): Bitmap {
     paint.strokeWidth = 2f * density
     canvas.drawCircle(center, center, 6.5f * density, paint)
 
+    markerBitmapCache.put(cacheKey, bitmap)
     return bitmap
 }
 
 private fun createMarkerBitmap(
     context: Context,
+    userId: String,
     name: String,
     avatarBase64: String?,
     statusMessage: String?,
@@ -528,6 +554,10 @@ private fun createMarkerBitmap(
     onAvatarLoaded: (() -> Unit)? = null
 ): Bitmap {
     val density = context.resources.displayMetrics.density
+    val avatarHash = avatarBase64?.hashCode() ?: 0
+    val cacheKey = "m_${userId}_${name}_${avatarHash}_${statusMessage.orEmpty()}_${batteryPercent}_${isCharging}_${isSelf}_${isLive}_${isGpsEnabled}_${(density * 10).toInt()}"
+    markerBitmapCache.get(cacheKey)?.let { if (!it.isRecycled) return it }
+
     val width = (146 * density).toInt()
     val height = (124 * density).toInt()
     val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
@@ -702,6 +732,9 @@ private fun createMarkerBitmap(
     ).toString()
     canvas.drawText(elided, centerX, pillTextY, paint)
 
+    if (avatarBitmap != null || avatarBase64.isNullOrBlank()) {
+        markerBitmapCache.put(cacheKey, bitmap)
+    }
     return bitmap
 }
 

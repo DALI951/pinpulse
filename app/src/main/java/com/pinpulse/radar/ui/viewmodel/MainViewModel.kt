@@ -518,14 +518,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun handleIncomingLocationPacket(packet: LocationPacket) {
-        recordTrailPoint(packet.userId, packet.latitude, packet.longitude, packet.speedKmh, packet.timestamp)
-
-        val currentFriends = prefs.loadFriends().toMutableList()
-        val index = currentFriends.indexOfFirst { f ->
+        // Fast in-memory guard: ignore packets from unknown users so SharedPreferences/Gson are never touched unnecessarily
+        val memFriends = friends.value
+        val memGroups = groups.value
+        val matchesFriendMem = memFriends.any { f ->
             f.id == packet.userId ||
             (packet.friendCode.isNotBlank() && f.friendCode.isNotBlank() && f.friendCode.equals(packet.friendCode, ignoreCase = true)) ||
             (packet.email.isNotBlank() && f.email.isNotBlank() && f.email.equals(packet.email, ignoreCase = true))
         }
+        val matchesGroupMem = memGroups.any { it.memberIds.contains(packet.userId) }
+        if (!matchesFriendMem && !matchesGroupMem) return
+
+        recordTrailPoint(packet.userId, packet.latitude, packet.longitude, packet.speedKmh, packet.timestamp)
+
+        val currentFriends = if (matchesFriendMem) prefs.loadFriends().toMutableList() else mutableListOf()
+        val index = if (matchesFriendMem) {
+            currentFriends.indexOfFirst { f ->
+                f.id == packet.userId ||
+                (packet.friendCode.isNotBlank() && f.friendCode.isNotBlank() && f.friendCode.equals(packet.friendCode, ignoreCase = true)) ||
+                (packet.email.isNotBlank() && f.email.isNotBlank() && f.email.equals(packet.email, ignoreCase = true))
+            }
+        } else -1
         if (index >= 0) {
             val existing = currentFriends[index]
             val hasNewCoords = packet.latitude != 0.0 || packet.longitude != 0.0

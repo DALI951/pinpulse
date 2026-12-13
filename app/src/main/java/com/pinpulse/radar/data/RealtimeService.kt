@@ -62,7 +62,7 @@ class RealtimeService private constructor(private val context: Context) {
         )
         private const val PAHO_ACTION_TIMEOUT_MS = 6_000L
         private const val SUBSCRIBE_CHUNK_SIZE = 12
-        private const val STALE_SOCKET_THRESHOLD_MS = 45_000L
+        private const val STALE_SOCKET_THRESHOLD_MS = 5 * 60_000L
         private const val PENDING_RING_TTL_MS = 45_000L
 
         @Volatile
@@ -204,7 +204,7 @@ class RealtimeService private constructor(private val context: Context) {
         val sinceConnected = if (lastConnectedRealtime > 0L) nowElapsed - lastConnectedRealtime else 0L
         val sinceLastMsg = if (lastMessageReceivedRealtime > 0L) nowElapsed - lastMessageReceivedRealtime else sinceConnected
         val missingCore = synchronized(subscribedTopics) {
-            !subscribedTopics.contains("pinpulse/v1/network/live") ||
+            (targetUser.id.isNotBlank() && !subscribedTopics.contains("pinpulse/v1/user/${targetUser.id}/status")) ||
                 (targetUser.id.isNotBlank() && !subscribedTopics.contains("pinpulse/v1/ring/${targetUser.id}"))
         }
         if (sinceConnected > STALE_SOCKET_THRESHOLD_MS && sinceLastMsg > STALE_SOCKET_THRESHOLD_MS) {
@@ -258,7 +258,7 @@ class RealtimeService private constructor(private val context: Context) {
             !connectedFriendCode.equals(targetUser.friendCode.trim(), ignoreCase = true)
         )
         val hasCoreSubs = isActiveConnected && synchronized(subscribedTopics) {
-            subscribedTopics.contains("pinpulse/v1/network/live") &&
+            (targetUser.id.isBlank() || subscribedTopics.contains("pinpulse/v1/user/${targetUser.id}/status")) &&
                 (targetUser.id.isBlank() || subscribedTopics.contains("pinpulse/v1/ring/${targetUser.id}"))
         }
         if (isActiveConnected && !identityChanged && hasCoreSubs) return
@@ -356,7 +356,7 @@ class RealtimeService private constructor(private val context: Context) {
                 val identityChanged = connectedUserId != user.id ||
                     !connectedFriendCode.equals(user.friendCode.trim(), ignoreCase = true)
                 val missingCore = synchronized(subscribedTopics) {
-                    !subscribedTopics.contains("pinpulse/v1/network/live") ||
+                    (user.id.isNotBlank() && !subscribedTopics.contains("pinpulse/v1/user/${user.id}/status")) ||
                         (user.id.isNotBlank() && !subscribedTopics.contains("pinpulse/v1/ring/${user.id}"))
                 }
                 if (forceResubscribe || identityChanged || missingCore) {
@@ -491,7 +491,8 @@ class RealtimeService private constructor(private val context: Context) {
             isAutomaticReconnect = false
             isCleanSession = true
             connectionTimeout = 6
-            keepAliveInterval = 20
+            // 120s keepalive cuts cellular/Wi-Fi radio tail-energy wakeups by 6x while staying under NAT timeouts
+            keepAliveInterval = 120
             maxInflight = 100
             if (brokerUrl.startsWith("ssl://") || brokerUrl.startsWith("wss://")) {
                 try {
@@ -552,9 +553,10 @@ class RealtimeService private constructor(private val context: Context) {
         val codeUpper = user.friendCode.trim().uppercase()
         val rawEmailLower = user.email.trim().lowercase()
 
-        // Highest-priority live radar & siren channels come FIRST
+        // Highest-priority live radar & siren channels come FIRST.
+        // Intentionally do NOT subscribe to global `pinpulse/v1/network/live` on client phones:
+        // clients subscribe to each friend/group member's own `/user/{id}/loc` so strangers never wake the radio!
         val coreTopics = mutableListOf(
-            "pinpulse/v1/network/live",
             "pinpulse/v1/ring/${user.id}",
             "pinpulse/v1/ring_pending/${user.id}",
             "pinpulse/v1/ring/broadcast",
@@ -665,8 +667,10 @@ class RealtimeService private constructor(private val context: Context) {
             allTopics.addAll(desiredTopics)
         }
         val ok = subscribeTopicsLocked(activeClient, allTopics.distinct(), qos = 1)
-        val hasLive = synchronized(subscribedTopics) { subscribedTopics.contains("pinpulse/v1/network/live") }
-        if (!ok || !hasLive) {
+        val hasCore = synchronized(subscribedTopics) {
+            user.id.isBlank() || subscribedTopics.contains("pinpulse/v1/ring/${user.id}")
+        }
+        if (!ok || !hasCore) {
             synchronized(subscribedTopics) {
                 subscribedTopics.clear()
             }

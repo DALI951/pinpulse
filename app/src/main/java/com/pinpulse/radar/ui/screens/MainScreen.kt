@@ -158,7 +158,8 @@ fun MainScreen(
     var nowTick by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
-            kotlinx.coroutines.delay(1000L)
+            // Check subscription cutoff once per minute instead of every 1s to avoid continuous UI recomposition
+            kotlinx.coroutines.delay(60_000L)
             nowTick = System.currentTimeMillis()
         }
     }
@@ -291,7 +292,7 @@ fun MainScreen(
             (context as? com.pinpulse.radar.MainActivity)?.promptTurnOnGpsDialog()
         }
         while (true) {
-            kotlinx.coroutines.delay(2500L)
+            kotlinx.coroutines.delay(15_000L)
             isGpsSwitchOn = viewModel.isSystemGpsEnabled()
         }
     }

@@ -17,7 +17,6 @@ import android.content.pm.ServiceInfo
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
-import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -45,9 +44,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -63,6 +64,9 @@ class LocationTrackingService : Service() {
         const val ACTION_STOP = "ACTION_STOP_TRACKING"
         const val ACTION_REFRESH_CLAP = "ACTION_REFRESH_CLAP_DETECTOR"
         const val ACTION_KEEPALIVE_ALARM = "com.pinpulse.radar.ACTION_KEEPALIVE_ALARM"
+        private const val WATCHDOG_INTERVAL_MS = 15 * 60_000L
+        private const val STANDBY_HEARTBEAT_MS = 5 * 60_000L
+        private const val SHORT_WAKELOCK_MS = 6_000L
 
         fun refreshClapDetection(context: Context) {
             val appCtx = context.applicationContext
@@ -95,8 +99,9 @@ class LocationTrackingService : Service() {
             private set
 
         fun onViewerWatching() {
+            val wasStandby = activeInstance?.currentTrackingMode != TrackingMode.LIVE_ACTIVE
             lastWatchTimestamp = System.currentTimeMillis()
-            activeInstance?.checkAndApplyTrackingMode()
+            activeInstance?.onWatchSignalReceived(wasStandby)
         }
 
         fun hasLocationPermission(context: Context): Boolean {
@@ -158,7 +163,7 @@ class LocationTrackingService : Service() {
             if (!inForeground && !hasBgLoc && !hasLocPerm) {
                 Log.d(TAG, "Background pulse mode (no location permission yet) — sending silent pulse")
                 performSilentBackgroundPulse(appCtx)
-                scheduleWatchdogAlarm(appCtx, 60_000L)
+                scheduleWatchdogAlarm(appCtx, WATCHDOG_INTERVAL_MS, exact = false)
                 return
             }
 
@@ -187,7 +192,7 @@ class LocationTrackingService : Service() {
             } catch (t: Throwable) {
                 Log.w(TAG, "FGS start deferred (${t.message}) — running silent background pulse instead")
                 performSilentBackgroundPulse(appCtx)
-                scheduleWatchdogAlarm(appCtx, 60_000L)
+                scheduleWatchdogAlarm(appCtx, WATCHDOG_INTERVAL_MS, exact = false)
             }
         }
 
@@ -327,7 +332,7 @@ class LocationTrackingService : Service() {
             }
         }
 
-        fun scheduleWatchdogAlarm(context: Context, delayMs: Long = 60_000L) {
+        fun scheduleWatchdogAlarm(context: Context, delayMs: Long = WATCHDOG_INTERVAL_MS, exact: Boolean = false) {
             try {
                 val appCtx = context.applicationContext
                 val alarmManager = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
@@ -345,13 +350,22 @@ class LocationTrackingService : Service() {
                 )
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    try {
-                        alarmManager.setExactAndAllowWhileIdle(
-                            AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                            triggerAt,
-                            receiverPending
-                        )
-                    } catch (se: SecurityException) {
+                    if (exact) {
+                        try {
+                            alarmManager.setExactAndAllowWhileIdle(
+                                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                                triggerAt,
+                                receiverPending
+                            )
+                        } catch (se: SecurityException) {
+                            alarmManager.setAndAllowWhileIdle(
+                                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                                triggerAt,
+                                receiverPending
+                            )
+                        }
+                    } else {
+                        // Inexact allow-while-idle lets Android batch maintenance wakeups cleanly in Doze
                         alarmManager.setAndAllowWhileIdle(
                             AlarmManager.ELAPSED_REALTIME_WAKEUP,
                             triggerAt,
@@ -359,11 +373,19 @@ class LocationTrackingService : Service() {
                         )
                     }
                 } else {
-                    alarmManager.setExact(
-                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                        triggerAt,
-                        receiverPending
-                    )
+                    if (exact) {
+                        alarmManager.setExact(
+                            AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                            triggerAt,
+                            receiverPending
+                        )
+                    } else {
+                        alarmManager.set(
+                            AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                            triggerAt,
+                            receiverPending
+                        )
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to schedule watchdog alarm: ${e.message}")
@@ -395,10 +417,16 @@ class LocationTrackingService : Service() {
     private lateinit var realtimeService: RealtimeService
 
     private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
     private var heartbeatJob: Job? = null
+    private val heartbeatWakeChannel = Channel<Unit>(Channel.CONFLATED)
     private var isListenersRegistered = false
     private var isExplicitlyStopped = false
+
+    @Volatile
+    private var lastNotifiedGpsState: Boolean? = null
+
+    @Volatile
+    private var lastKnownGpsEnabled: Boolean = true
 
     @Volatile
     private var lastLocationElapsedRealtime: Long = 0L
@@ -414,7 +442,30 @@ class LocationTrackingService : Service() {
 
     private val providersChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            val wasOn = lastKnownGpsEnabled
             checkAndEnforceGpsProvider()
+            val isNowOn = try {
+                locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)
+            } catch (_: Exception) {
+                false
+            }
+            if (wasOn && !isNowOn && !isSystemLocationEnabled()) {
+                val u = prefs.loadCurrentUser()
+                if (u != null) {
+                    val now = System.currentTimeMillis()
+                    val (bat, chg) = getBatteryInfo()
+                    val updated = u.copy(
+                        isGpsEnabled = false,
+                        batteryPercent = bat,
+                        isCharging = chg,
+                        lastUpdated = now
+                    )
+                    prefs.saveCurrentUser(updated)
+                    realtimeService.publishLocation(buildLocationPacket(updated, false, now))
+                }
+            } else if (!wasOn && isNowOn) {
+                pollBestAvailableLocation()
+            }
         }
     }
 
@@ -427,7 +478,11 @@ class LocationTrackingService : Service() {
         locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
 
         createNotificationChannel()
-        ensureWakeAndWifiLocks()
+        lastKnownGpsEnabled = try {
+            locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)
+        } catch (_: Exception) {
+            true
+        }
 
         try {
             registerReceiver(providersChangeReceiver, IntentFilter(LocationManager.PROVIDERS_CHANGED_ACTION))
@@ -489,53 +544,46 @@ class LocationTrackingService : Service() {
         }
     }
 
+    fun onWatchSignalReceived(wasStandby: Boolean) {
+        acquireShortWakeLock(SHORT_WAKELOCK_MS)
+        checkAndApplyTrackingMode()
+        if (wasStandby) {
+            pollBestAvailableLocation()
+        }
+        heartbeatWakeChannel.trySend(Unit)
+    }
+
     fun pokeFromExternalTrigger() {
-        ensureWakeAndWifiLocks()
-        scheduleWatchdogAlarm(this, 60_000L)
+        scheduleWatchdogAlarm(this, WATCHDOG_INTERVAL_MS, exact = false)
         realtimeService.ensureConnected()
         if (!isListenersRegistered && hasLocationPermission(this)) {
             requestLocationUpdates()
         }
-        pollBestAvailableLocation()
+        val u = prefs.loadCurrentUser()
+        val hasNoCoords = u == null || (u.latitude == 0.0 && u.longitude == 0.0)
+        // Only trigger an active high-accuracy GPS poll if someone is actively watching, SOS is active, or we have no coords yet
+        if (currentTrackingMode == TrackingMode.LIVE_ACTIVE || hasNoCoords) {
+            acquireShortWakeLock(SHORT_WAKELOCK_MS)
+            pollBestAvailableLocation()
+        }
         syncClapDetector(promoteMicrophoneFgsIfForeground = isAppInForeground(this))
     }
 
-    @Suppress("DEPRECATION")
-    private fun ensureWakeAndWifiLocks() {
+    private fun acquireShortWakeLock(durationMs: Long = SHORT_WAKELOCK_MS) {
         try {
             if (wakeLock == null) {
                 val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
                 wakeLock = powerManager.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK,
-                    "PinPulse::TrackingWakeLock"
+                    "PinPulse::TrackingBurstWakeLock"
                 ).apply {
                     setReferenceCounted(false)
                 }
             }
-            if (wakeLock?.isHeld != true) {
-                wakeLock?.acquire()
-            }
+            // Timed wake lock only — NEVER hold an indefinite wake lock or WifiLock 24/7!
+            wakeLock?.acquire(durationMs.coerceIn(1_000L, 15_000L))
         } catch (e: Exception) {
-            Log.w(TAG, "WakeLock acquire error: ${e.message}")
-        }
-
-        try {
-            if (wifiLock == null) {
-                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                val lockType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                } else {
-                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                }
-                wifiLock = wm?.createWifiLock(lockType, "PinPulse::TrackingWifiLock")?.apply {
-                    setReferenceCounted(false)
-                }
-            }
-            if (wifiLock?.isHeld != true) {
-                wifiLock?.acquire()
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "WifiLock acquire error: ${e.message}")
+            Log.w(TAG, "Short WakeLock acquire error: ${e.message}")
         }
     }
 
@@ -549,6 +597,7 @@ class LocationTrackingService : Service() {
                     isExplicitlyStopped = true
                     isServiceRunningInForeground = false
                     hasMicrophoneFgsType = false
+                    lastNotifiedGpsState = null
                     handleStopTracking()
                     try {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -670,8 +719,7 @@ class LocationTrackingService : Service() {
             isServiceRunningInForeground = true
         }
 
-        ensureWakeAndWifiLocks()
-        scheduleWatchdogAlarm(this, 60_000L)
+        scheduleWatchdogAlarm(this, WATCHDOG_INTERVAL_MS, exact = false)
 
         val currentUser = prefs.loadCurrentUser()
         if (currentUser != null) {
@@ -690,74 +738,91 @@ class LocationTrackingService : Service() {
         }
 
         syncClapDetector(promoteMicrophoneFgsIfForeground = false)
-        pollBestAvailableLocation()
+        // Initial single fix only if we don't have coordinates yet or someone is actively watching
+        val needsInitialFix = currentUser == null ||
+            (currentUser.latitude == 0.0 && currentUser.longitude == 0.0) ||
+            currentTrackingMode == TrackingMode.LIVE_ACTIVE
+        if (needsInitialFix) {
+            pollBestAvailableLocation()
+        }
 
         if (heartbeatJob?.isActive != true) {
             heartbeatJob = serviceScope.launch {
-                var tickCount = 0
                 var lastHeartbeatBroadcastRealtime = 0L
+                var lastWatchdogScheduledRealtime = SystemClock.elapsedRealtime()
                 while (isActive) {
-                    delay(1000L)
-                    tickCount++
                     try {
-                        ensureWakeAndWifiLocks()
-
                         val user = prefs.loadCurrentUser()
                         if (user != null) {
                             realtimeService.ensureConnected(user)
 
                             val statusUpper = user.accountStatus.uppercase()
-                            if (statusUpper == "BANNED" || statusUpper == "DEACTIVATED" || statusUpper == "DELETED") {
-                                continue
-                            }
-
-                            if (tickCount % 5 == 0 && hasLocationPermission(this@LocationTrackingService)) {
-                                checkAndApplyTrackingMode()
+                            if (statusUpper != "BANNED" && statusUpper != "DEACTIVATED" && statusUpper != "DELETED") {
+                                if (hasLocationPermission(this@LocationTrackingService)) {
+                                    checkAndApplyTrackingMode()
+                                }
                                 checkAndEnforceGpsProvider()
-                            }
 
-                            val currentRateSec = user.rateLimitSec.coerceIn(1, 300)
-                            val nowElapsed = SystemClock.elapsedRealtime()
-                            if (tickCount % 12 == 0 && (nowElapsed - lastLocationElapsedRealtime > 10_000L)) {
-                                pollBestAvailableLocation()
-                            }
+                                val currentRateSec = user.rateLimitSec.coerceIn(1, 300)
+                                val nowElapsed = SystemClock.elapsedRealtime()
+                                val isLiveMode = (currentTrackingMode == TrackingMode.LIVE_ACTIVE)
 
-                            if (tickCount % 45 == 0) {
-                                scheduleWatchdogAlarm(this@LocationTrackingService, 60_000L)
-                            }
+                                // Only force an active high-accuracy GPS poll when in LIVE_ACTIVE mode and stale
+                                val staleLiveThresholdMs = maxOf(12_000L, currentRateSec * 2_000L)
+                                if (isLiveMode && (nowElapsed - lastLocationElapsedRealtime > staleLiveThresholdMs)) {
+                                    pollBestAvailableLocation()
+                                }
 
-                            val broadcastIntervalMs = if (currentTrackingMode == TrackingMode.LIVE_ACTIVE) {
-                                (currentRateSec * 1000L)
-                            } else {
-                                300_000L // 5 minutes in low-power standby mode
-                            }
+                                if ((nowElapsed - lastWatchdogScheduledRealtime) >= WATCHDOG_INTERVAL_MS) {
+                                    lastWatchdogScheduledRealtime = nowElapsed
+                                    scheduleWatchdogAlarm(this@LocationTrackingService, WATCHDOG_INTERVAL_MS, exact = false)
+                                }
 
-                            if ((nowElapsed - lastHeartbeatBroadcastRealtime) >= broadcastIntervalMs) {
-                                lastHeartbeatBroadcastRealtime = nowElapsed
-                                if (user.latitude != 0.0 || user.longitude != 0.0) {
-                                    val (batteryPct, isCharging) = getBatteryInfo(this@LocationTrackingService)
-                                    val gpsOn = isSystemLocationEnabled()
-                                    val now = System.currentTimeMillis()
-                                    val friendsCount = prefs.loadFriends().size
-                                    val groupsCount = prefs.loadGroups().size
-                                    val updatedUser = user.copy(
-                                        batteryPercent = batteryPct,
-                                        isCharging = isCharging,
-                                        isSharingLocation = true,
-                                        isGpsEnabled = gpsOn,
-                                        friendsCount = friendsCount,
-                                        groupsCount = groupsCount,
-                                        lastUpdated = now
-                                    )
-                                    prefs.saveCurrentUser(updatedUser)
+                                val broadcastIntervalMs = if (isLiveMode) {
+                                    (currentRateSec * 1000L).coerceAtLeast(3_000L)
+                                } else {
+                                    STANDBY_HEARTBEAT_MS // 5 minutes in low-power standby mode
+                                }
 
-                                    val packet = buildLocationPacket(updatedUser, gpsOn, now)
-                                    realtimeService.publishLocation(packet)
+                                if ((nowElapsed - lastHeartbeatBroadcastRealtime) >= broadcastIntervalMs) {
+                                    lastHeartbeatBroadcastRealtime = nowElapsed
+                                    if (user.latitude != 0.0 || user.longitude != 0.0) {
+                                        val (batteryPct, isCharging) = getBatteryInfo(this@LocationTrackingService)
+                                        val gpsOn = isSystemLocationEnabled()
+                                        val now = System.currentTimeMillis()
+                                        val friendsCount = prefs.loadFriends().size
+                                        val groupsCount = prefs.loadGroups().size
+                                        val updatedUser = user.copy(
+                                            batteryPercent = batteryPct,
+                                            isCharging = isCharging,
+                                            isSharingLocation = true,
+                                            isGpsEnabled = gpsOn,
+                                            friendsCount = friendsCount,
+                                            groupsCount = groupsCount,
+                                            lastUpdated = now
+                                        )
+                                        prefs.saveCurrentUser(updatedUser)
+
+                                        val packet = buildLocationPacket(updatedUser, gpsOn, now)
+                                        realtimeService.publishLocation(packet)
+                                    }
                                 }
                             }
                         }
                     } catch (t: Throwable) {
                         Log.w(TAG, "Heartbeat tick error: ${t.message}")
+                    }
+
+                    // Adaptive sleep: short in LIVE_ACTIVE, deep 5-minute sleep in STANDBY_PASSIVE
+                    // (wakes instantly via heartbeatWakeChannel when a friend starts watching!)
+                    val nextSleepMs = if (currentTrackingMode == TrackingMode.LIVE_ACTIVE) {
+                        val rateSec = (prefs.loadCurrentUser()?.rateLimitSec ?: 3).coerceIn(3, 60)
+                        rateSec * 1000L
+                    } else {
+                        STANDBY_HEARTBEAT_MS
+                    }
+                    withTimeoutOrNull(nextSleepMs) {
+                        heartbeatWakeChannel.receive()
                     }
                 }
             }
@@ -1015,8 +1080,8 @@ class LocationTrackingService : Service() {
         lastRegisteredRateLimitSec = rateSec
 
         val intervalMs = when (mode) {
-            TrackingMode.LIVE_ACTIVE -> (rateSec * 1000L).coerceAtLeast(1000L)
-            TrackingMode.STANDBY_PASSIVE -> 300_000L // 5 minutes standby
+            TrackingMode.LIVE_ACTIVE -> (rateSec * 1000L).coerceAtLeast(3000L)
+            TrackingMode.STANDBY_PASSIVE -> STANDBY_HEARTBEAT_MS // 5 minutes standby
         }
         val priority = when (mode) {
             TrackingMode.LIVE_ACTIVE -> Priority.PRIORITY_HIGH_ACCURACY
@@ -1024,13 +1089,14 @@ class LocationTrackingService : Service() {
         }
         val minDistanceMeters = when (mode) {
             TrackingMode.LIVE_ACTIVE -> 0f
-            TrackingMode.STANDBY_PASSIVE -> 100f // Only report when moved > 100 meters
+            TrackingMode.STANDBY_PASSIVE -> 150f // Only report when moved > 150 meters
         }
 
+        var fusedRegistered = false
         try {
             val locationRequest = LocationRequest.Builder(priority, intervalMs)
-                .setMinUpdateIntervalMillis(if (mode == TrackingMode.LIVE_ACTIVE) (intervalMs / 2).coerceAtLeast(800L) else 60_000L)
-                .setMaxUpdateDelayMillis(intervalMs + 2000L)
+                .setMinUpdateIntervalMillis(if (mode == TrackingMode.LIVE_ACTIVE) (intervalMs / 2).coerceAtLeast(1500L) else 180_000L)
+                .setMaxUpdateDelayMillis(if (mode == TrackingMode.LIVE_ACTIVE) intervalMs + 2000L else intervalMs * 2)
                 .setMinUpdateDistanceMeters(minDistanceMeters)
                 .setWaitForAccurateLocation(false)
                 .build()
@@ -1041,47 +1107,43 @@ class LocationTrackingService : Service() {
                 locationCallback,
                 Looper.getMainLooper()
             )
+            fusedRegistered = true
             isListenersRegistered = true
             Log.d(TAG, "Applied tracking mode: $mode (interval=${intervalMs}ms, minDistance=${minDistanceMeters}m)")
         } catch (e: Exception) {
             Log.e(TAG, "Error requesting fused location ($mode): ${e.message}")
         }
 
+        // Never run duplicate native GPS_PROVIDER + NETWORK_PROVIDER listeners alongside FusedLocationProviderClient!
+        // Only fall back to native LocationManager if Fused registration failed (e.g., devices without Play Services).
         try {
             locationManager.removeUpdates(nativeLocationListener)
-            if (mode == TrackingMode.LIVE_ACTIVE) {
-                if (locationManager.allProviders.contains(LocationManager.GPS_PROVIDER)) {
-                    locationManager.requestLocationUpdates(
-                        LocationManager.GPS_PROVIDER,
-                        intervalMs,
-                        0f,
-                        nativeLocationListener,
-                        Looper.getMainLooper()
-                    )
+            if (!fusedRegistered) {
+                if (mode == TrackingMode.LIVE_ACTIVE) {
+                    if (locationManager.allProviders.contains(LocationManager.GPS_PROVIDER)) {
+                        locationManager.requestLocationUpdates(
+                            LocationManager.GPS_PROVIDER,
+                            intervalMs,
+                            0f,
+                            nativeLocationListener,
+                            Looper.getMainLooper()
+                        )
+                    }
+                } else {
+                    if (locationManager.allProviders.contains(LocationManager.PASSIVE_PROVIDER)) {
+                        locationManager.requestLocationUpdates(
+                            LocationManager.PASSIVE_PROVIDER,
+                            intervalMs,
+                            150f,
+                            nativeLocationListener,
+                            Looper.getMainLooper()
+                        )
+                    }
                 }
-                if (locationManager.allProviders.contains(LocationManager.NETWORK_PROVIDER)) {
-                    locationManager.requestLocationUpdates(
-                        LocationManager.NETWORK_PROVIDER,
-                        intervalMs,
-                        0f,
-                        nativeLocationListener,
-                        Looper.getMainLooper()
-                    )
-                }
-            } else {
-                // In standby: register PASSIVE_PROVIDER only to eliminate GPS satellite hardware battery drain
-                if (locationManager.allProviders.contains(LocationManager.PASSIVE_PROVIDER)) {
-                    locationManager.requestLocationUpdates(
-                        LocationManager.PASSIVE_PROVIDER,
-                        intervalMs,
-                        100f,
-                        nativeLocationListener,
-                        Looper.getMainLooper()
-                    )
-                }
+                isListenersRegistered = true
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Native LocationManager registration warning ($mode): ${e.message}")
+            Log.w(TAG, "Native LocationManager fallback warning ($mode): ${e.message}")
         }
     }
 
@@ -1350,6 +1412,8 @@ class LocationTrackingService : Service() {
         } catch (_: Exception) {
             false
         }
+        val stateChanged = (isGpsOn != lastKnownGpsEnabled)
+        lastKnownGpsEnabled = isGpsOn
         if (!isGpsOn) {
             updateNotificationForGpsState(false)
             if (isAppInForeground(this@LocationTrackingService)) {
@@ -1363,12 +1427,17 @@ class LocationTrackingService : Service() {
             }
         } else {
             updateNotificationForGpsState(true)
-            pollBestAvailableLocation()
+            // Only trigger an immediate location poll if GPS actually just switched from OFF -> ON
+            if (stateChanged) {
+                pollBestAvailableLocation()
+            }
         }
     }
 
     private fun updateNotificationForGpsState(isGpsOn: Boolean) {
         if (!isServiceRunningInForeground) return
+        if (lastNotifiedGpsState == isGpsOn) return
+        lastNotifiedGpsState = isGpsOn
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         val notif = if (!isGpsOn) {
             buildNotification("⚠️ GPS is turned OFF! Elderly Safety requires GPS to be active.", isGpsWarning = true)
@@ -1427,7 +1496,7 @@ class LocationTrackingService : Service() {
         val currentUser = prefs.loadCurrentUser()
         if (currentUser != null && !isExplicitlyStopped) {
             Log.d(TAG, "Task removed from Recents — preserving 24/7 background location tracking!")
-            scheduleWatchdogAlarm(applicationContext, 1500L)
+            scheduleWatchdogAlarm(applicationContext, 1500L, exact = true)
             // Keep existing foreground session alive without re-calling startForeground() from background
             pokeFromExternalTrigger()
         }
@@ -1469,6 +1538,7 @@ class LocationTrackingService : Service() {
         ClapDetectorManager.stop()
         isServiceRunningInForeground = false
         hasMicrophoneFgsType = false
+        lastNotifiedGpsState = null
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -1486,11 +1556,6 @@ class LocationTrackingService : Service() {
                 wakeLock?.release()
             }
         } catch (e: Exception) {}
-        try {
-            if (wifiLock?.isHeld == true) {
-                wifiLock?.release()
-            }
-        } catch (e: Exception) {}
 
         try {
             unregisterReceiver(providersChangeReceiver)
@@ -1498,7 +1563,7 @@ class LocationTrackingService : Service() {
 
         if (!isExplicitlyStopped && prefs.loadCurrentUser() != null) {
             Log.w(TAG, "Service destroyed unexpectedly — scheduling immediate watchdog revival!")
-            scheduleWatchdogAlarm(applicationContext, 2000L)
+            scheduleWatchdogAlarm(applicationContext, 2000L, exact = true)
         }
     }
 
