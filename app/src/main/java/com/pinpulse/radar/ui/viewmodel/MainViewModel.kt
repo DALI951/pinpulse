@@ -271,12 +271,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Record our own 15-minute movement breadcrumb trail & enforce plan quotas whenever currentUser updates
+        // Record our own 15-minute movement breadcrumb trail & enforce plan quotas only when plan/limits actually change
         viewModelScope.launch {
+            var lastQuotaKey = ""
             currentUser.collect { me ->
                 try {
                     if (me != null) {
-                        enforcePlanQuotasAndTrimExcess()
+                        val quotaKey = "${me.subscriptionPlan}|${me.maxFriends}|${me.maxGroups}|${me.accountStatus}"
+                        if (quotaKey != lastQuotaKey) {
+                            lastQuotaKey = quotaKey
+                            enforcePlanQuotasAndTrimExcess()
+                        }
                         if (me.latitude != 0.0 || me.longitude != 0.0) {
                             recordTrailPoint(me.id, me.latitude, me.longitude, me.speedKmh, me.lastUpdated)
                         }

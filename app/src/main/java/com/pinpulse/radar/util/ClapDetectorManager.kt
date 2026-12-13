@@ -60,6 +60,8 @@ object ClapDetectorManager {
     private const val SAMPLE_RATE = 16_000
     private const val FFT_SIZE = 256          // 16 ms frame, 62.5 Hz per bin
     private const val HOP_SAMPLES = 256       // Non-overlapping 16 ms frames (ultra-low CPU)
+    private const val READ_BATCH_FRAMES = 4   // Batch 4 frames (64 ms) per JNI read -> 4x fewer CPU wakeups!
+    private const val READ_BATCH_SAMPLES = HOP_SAMPLES * READ_BATCH_FRAMES
 
     // Frequency bin ranges at 16 kHz / 256 = 62.5 Hz per bin
     private const val LOW_BIN_START = 2       // 125 Hz
@@ -335,8 +337,9 @@ object ClapDetectorManager {
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(HOP_SAMPLES * 2 * 4)
+        ).coerceAtLeast(READ_BATCH_SAMPLES * 2 * 2)
 
+        val batchBuffer = ShortArray(READ_BATCH_SAMPLES)
         val frameBuffer = ShortArray(HOP_SAMPLES)
         val fftReal = DoubleArray(FFT_SIZE)
         val fftImag = DoubleArray(FFT_SIZE)
@@ -403,14 +406,14 @@ object ClapDetectorManager {
                 var permCheckCounter = 0
 
                 while (isActive && cachedEligible && cachedEnabled && cachedHasMicPerm) {
-                    // Lightweight permission sanity check once every ~8s (500 frames), zero SharedPreferences/Gson in hot loop
-                    if (++permCheckCounter >= 500) {
+                    // Lightweight permission sanity check once every ~8s (125 batched reads), zero SharedPreferences/Gson in hot loop
+                    if (++permCheckCounter >= 125) {
                         permCheckCounter = 0
                         cachedHasMicPerm = hasMicrophonePermission(appContext)
                         if (!cachedHasMicPerm) break
                     }
 
-                    val readCount = audioRecord.read(frameBuffer, 0, frameBuffer.size)
+                    val readCount = audioRecord.read(batchBuffer, 0, batchBuffer.size)
                     if (readCount <= 0) {
                         consecutiveReadErrors++
                         if (consecutiveReadErrors >= 15) {
@@ -420,25 +423,30 @@ object ClapDetectorManager {
                         continue
                     }
                     consecutiveReadErrors = 0
-                    if (readCount < FFT_SIZE) continue
+                    val fullFrames = readCount / FFT_SIZE
+                    if (fullFrames <= 0) continue
 
-                    val now = System.currentTimeMillis()
-                    val sirenNow = SirenHelper.isCurrentlyPlaying()
-                    if (sirenNow) {
-                        wasSirenPlaying = true
-                        inBurst = false
-                        clapCount = 0
-                        if (_status.value.pendingClapCount != 0) {
-                            _status.value = _status.value.copy(pendingClapCount = 0)
+                    val batchEndNow = System.currentTimeMillis()
+                    for (frameIdx in 0 until fullFrames) {
+                        System.arraycopy(batchBuffer, frameIdx * FFT_SIZE, frameBuffer, 0, FFT_SIZE)
+                        // Preserve exact 16ms frame timing across the 4-frame batch
+                        val now = batchEndNow - ((fullFrames - 1 - frameIdx) * 16L)
+                        val sirenNow = SirenHelper.isCurrentlyPlaying()
+                        if (sirenNow) {
+                            wasSirenPlaying = true
+                            inBurst = false
+                            clapCount = 0
+                            if (_status.value.pendingClapCount != 0) {
+                                _status.value = _status.value.copy(pendingClapCount = 0)
+                            }
+                            continue
+                        } else if (wasSirenPlaying) {
+                            wasSirenPlaying = false
+                            lastSirenEndedAt = now
+                            inBurst = false
+                            clapCount = 0
+                            continue
                         }
-                        continue
-                    } else if (wasSirenPlaying) {
-                        wasSirenPlaying = false
-                        lastSirenEndedAt = now
-                        inBurst = false
-                        clapCount = 0
-                        continue
-                    }
 
                     val prof = profileFor(cachedSensitivity)
                     val requiredClaps = cachedRequiredClaps
@@ -655,6 +663,7 @@ object ClapDetectorManager {
                         // Track noise upward gently and downward slightly faster so it recovers after speech
                         val alpha = if (clapBandRms < clapBandFloor) 0.06 else 0.025
                         clapBandFloor = (clapBandFloor * (1.0 - alpha) + clapBandRms * alpha).coerceIn(45.0, 1_800.0)
+                    }
                     }
                 }
             } catch (ce: CancellationException) {

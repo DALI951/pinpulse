@@ -18,49 +18,95 @@ class AppPreferences(context: Context) {
     private val prefs: SharedPreferences = context.getSharedPreferences("pinpulse_prefs", Context.MODE_PRIVATE)
     private val gson = Gson()
 
-    private val _currentUserFlow = MutableStateFlow<User?>(loadCurrentUser())
-    val currentUserFlow: StateFlow<User?> = _currentUserFlow.asStateFlow()
+    @Volatile
+    private var listenerRegistered = false
 
-    private val _friendsFlow = MutableStateFlow<List<User>>(loadFriends())
-    val friendsFlow: StateFlow<List<User>> = _friendsFlow.asStateFlow()
+    private val _currentUserFlow = lazy {
+        ensureListenerRegistered()
+        MutableStateFlow<User?>(loadCurrentUser())
+    }
+    val currentUserFlow: StateFlow<User?>
+        get() = _currentUserFlow.value.asStateFlow()
 
-    private val _groupsFlow = MutableStateFlow<List<Group>>(loadGroups())
-    val groupsFlow: StateFlow<List<Group>> = _groupsFlow.asStateFlow()
+    private val _friendsFlow = lazy {
+        ensureListenerRegistered()
+        MutableStateFlow<List<User>>(loadFriends())
+    }
+    val friendsFlow: StateFlow<List<User>>
+        get() = _friendsFlow.value.asStateFlow()
 
-    private val _pendingRequestsFlow = MutableStateFlow<List<FriendRequest>>(loadPendingRequests())
-    val pendingRequestsFlow: StateFlow<List<FriendRequest>> = _pendingRequestsFlow.asStateFlow()
+    private val _groupsFlow = lazy {
+        ensureListenerRegistered()
+        MutableStateFlow<List<Group>>(loadGroups())
+    }
+    val groupsFlow: StateFlow<List<Group>>
+        get() = _groupsFlow.value.asStateFlow()
 
-    private val _hiddenFromGeneralMapFlow = MutableStateFlow<Set<String>>(loadHiddenUserIds())
-    val hiddenFromGeneralMapFlow: StateFlow<Set<String>> = _hiddenFromGeneralMapFlow.asStateFlow()
+    private val _pendingRequestsFlow = lazy {
+        ensureListenerRegistered()
+        MutableStateFlow<List<FriendRequest>>(loadPendingRequests())
+    }
+    val pendingRequestsFlow: StateFlow<List<FriendRequest>>
+        get() = _pendingRequestsFlow.value.asStateFlow()
 
-    private val _mapStyleFlow = MutableStateFlow(prefs.getString("map_style", "streets") ?: "streets")
-    val mapStyleFlow: StateFlow<String> = _mapStyleFlow.asStateFlow()
+    private val _hiddenFromGeneralMapFlow = lazy {
+        ensureListenerRegistered()
+        MutableStateFlow<Set<String>>(loadHiddenUserIds())
+    }
+    val hiddenFromGeneralMapFlow: StateFlow<Set<String>>
+        get() = _hiddenFromGeneralMapFlow.value.asStateFlow()
 
-    private val _selfMarkerModeFlow = MutableStateFlow(prefs.getString("self_marker_mode", "FULL") ?: "FULL")
-    val selfMarkerModeFlow: StateFlow<String> = _selfMarkerModeFlow.asStateFlow()
+    private val _mapStyleFlow = lazy {
+        ensureListenerRegistered()
+        MutableStateFlow(prefs.getString("map_style", "streets") ?: "streets")
+    }
+    val mapStyleFlow: StateFlow<String>
+        get() = _mapStyleFlow.value.asStateFlow()
 
-    private val _nearbyMarkerModeFlow = MutableStateFlow(prefs.getString("nearby_marker_mode", "SPREAD") ?: "SPREAD")
-    val nearbyMarkerModeFlow: StateFlow<String> = _nearbyMarkerModeFlow.asStateFlow()
+    private val _selfMarkerModeFlow = lazy {
+        ensureListenerRegistered()
+        MutableStateFlow(prefs.getString("self_marker_mode", "FULL") ?: "FULL")
+    }
+    val selfMarkerModeFlow: StateFlow<String>
+        get() = _selfMarkerModeFlow.value.asStateFlow()
 
-    private val _hasSecurityPinFlow = MutableStateFlow(hasSecurityPin())
-    val hasSecurityPinFlow: StateFlow<Boolean> = _hasSecurityPinFlow.asStateFlow()
+    private val _nearbyMarkerModeFlow = lazy {
+        ensureListenerRegistered()
+        MutableStateFlow(prefs.getString("nearby_marker_mode", "SPREAD") ?: "SPREAD")
+    }
+    val nearbyMarkerModeFlow: StateFlow<String>
+        get() = _nearbyMarkerModeFlow.value.asStateFlow()
+
+    private val _hasSecurityPinFlow = lazy {
+        ensureListenerRegistered()
+        MutableStateFlow(hasSecurityPin())
+    }
+    val hasSecurityPinFlow: StateFlow<Boolean>
+        get() = _hasSecurityPinFlow.value.asStateFlow()
 
     private val prefChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when (key) {
-            "current_user" -> _currentUserFlow.value = loadCurrentUser()
-            "friends_list" -> _friendsFlow.value = loadFriends()
-            "groups_list" -> _groupsFlow.value = loadGroups()
-            "pending_requests" -> _pendingRequestsFlow.value = loadPendingRequests()
-            "hidden_from_general" -> _hiddenFromGeneralMapFlow.value = loadHiddenUserIds()
-            "map_style" -> _mapStyleFlow.value = prefs.getString("map_style", "streets") ?: "streets"
-            "self_marker_mode" -> _selfMarkerModeFlow.value = prefs.getString("self_marker_mode", "FULL") ?: "FULL"
-            "nearby_marker_mode" -> _nearbyMarkerModeFlow.value = prefs.getString("nearby_marker_mode", "SPREAD") ?: "SPREAD"
-            "security_pin" -> _hasSecurityPinFlow.value = hasSecurityPin()
+            "current_user" -> if (_currentUserFlow.isInitialized()) _currentUserFlow.value.value = loadCurrentUser()
+            "friends_list" -> if (_friendsFlow.isInitialized()) _friendsFlow.value.value = loadFriends()
+            "groups_list" -> if (_groupsFlow.isInitialized()) _groupsFlow.value.value = loadGroups()
+            "pending_requests" -> if (_pendingRequestsFlow.isInitialized()) _pendingRequestsFlow.value.value = loadPendingRequests()
+            "hidden_from_general" -> if (_hiddenFromGeneralMapFlow.isInitialized()) _hiddenFromGeneralMapFlow.value.value = loadHiddenUserIds()
+            "map_style" -> if (_mapStyleFlow.isInitialized()) _mapStyleFlow.value.value = prefs.getString("map_style", "streets") ?: "streets"
+            "self_marker_mode" -> if (_selfMarkerModeFlow.isInitialized()) _selfMarkerModeFlow.value.value = prefs.getString("self_marker_mode", "FULL") ?: "FULL"
+            "nearby_marker_mode" -> if (_nearbyMarkerModeFlow.isInitialized()) _nearbyMarkerModeFlow.value.value = prefs.getString("nearby_marker_mode", "SPREAD") ?: "SPREAD"
+            "security_pin" -> if (_hasSecurityPinFlow.isInitialized()) _hasSecurityPinFlow.value.value = hasSecurityPin()
         }
     }
 
-    init {
-        prefs.registerOnSharedPreferenceChangeListener(prefChangeListener)
+    private fun ensureListenerRegistered() {
+        if (!listenerRegistered) {
+            synchronized(this) {
+                if (!listenerRegistered) {
+                    prefs.registerOnSharedPreferenceChangeListener(prefChangeListener)
+                    listenerRegistered = true
+                }
+            }
+        }
     }
 
     fun loadCurrentUser(): User? {
@@ -74,12 +120,12 @@ class AppPreferences(context: Context) {
 
     fun saveCurrentUser(user: User) {
         prefs.edit().putString("current_user", gson.toJson(user)).apply()
-        _currentUserFlow.value = user
+        if (_currentUserFlow.isInitialized()) _currentUserFlow.value.value = user
     }
 
     fun clearSession() {
         prefs.edit().remove("current_user").apply()
-        _currentUserFlow.value = null
+        if (_currentUserFlow.isInitialized()) _currentUserFlow.value.value = null
     }
 
     fun generateDeterministicUserId(email: String): String {
@@ -119,7 +165,7 @@ class AppPreferences(context: Context) {
 
     fun saveFriends(friends: List<User>) {
         prefs.edit().putString("friends_list", gson.toJson(friends)).apply()
-        _friendsFlow.value = friends
+        if (_friendsFlow.isInitialized()) _friendsFlow.value.value = friends
     }
 
     fun addOrUpdateFriend(friend: User) {
@@ -157,7 +203,7 @@ class AppPreferences(context: Context) {
 
     fun saveGroups(groups: List<Group>) {
         prefs.edit().putString("groups_list", gson.toJson(groups)).apply()
-        _groupsFlow.value = groups
+        if (_groupsFlow.isInitialized()) _groupsFlow.value.value = groups
     }
 
     fun addOrUpdateGroup(group: Group) {
@@ -190,18 +236,18 @@ class AppPreferences(context: Context) {
             current.add(userId)
         }
         prefs.edit().putStringSet("hidden_from_general", current).apply()
-        _hiddenFromGeneralMapFlow.value = current
+        if (_hiddenFromGeneralMapFlow.isInitialized()) _hiddenFromGeneralMapFlow.value.value = current
     }
 
     fun isHiddenFromGeneral(userId: String): Boolean {
-        return _hiddenFromGeneralMapFlow.value.contains(userId)
+        return loadHiddenUserIds().contains(userId)
     }
 
     // --- Map Style ---
 
     fun setMapStyle(style: String) {
         prefs.edit().putString("map_style", style).apply()
-        _mapStyleFlow.value = style
+        if (_mapStyleFlow.isInitialized()) _mapStyleFlow.value.value = style
     }
 
     // --- Pending Requests ---
@@ -219,7 +265,7 @@ class AppPreferences(context: Context) {
 
     fun savePendingRequests(requests: List<FriendRequest>) {
         prefs.edit().putString("pending_requests", gson.toJson(requests)).apply()
-        _pendingRequestsFlow.value = requests
+        if (_pendingRequestsFlow.isInitialized()) _pendingRequestsFlow.value.value = requests
     }
 
     fun addPendingRequest(request: FriendRequest) {
@@ -291,13 +337,13 @@ class AppPreferences(context: Context) {
         val clean = pin.trim().filter { it.isDigit() }.take(6)
         if (clean.length in 4..6) {
             prefs.edit().putString("security_pin", clean).apply()
-            _hasSecurityPinFlow.value = true
+            if (_hasSecurityPinFlow.isInitialized()) _hasSecurityPinFlow.value.value = true
         }
     }
 
     fun clearSecurityPin() {
         prefs.edit().remove("security_pin").apply()
-        _hasSecurityPinFlow.value = false
+        if (_hasSecurityPinFlow.isInitialized()) _hasSecurityPinFlow.value.value = false
     }
 
     fun hasCustomSecurityPin(): Boolean {
@@ -320,7 +366,7 @@ class AppPreferences(context: Context) {
             else -> "FULL"
         }
         prefs.edit().putString("self_marker_mode", valid).apply()
-        _selfMarkerModeFlow.value = valid
+        if (_selfMarkerModeFlow.isInitialized()) _selfMarkerModeFlow.value.value = valid
     }
 
     /**
@@ -338,7 +384,7 @@ class AppPreferences(context: Context) {
             else -> "SPREAD"
         }
         prefs.edit().putString("nearby_marker_mode", valid).apply()
-        _nearbyMarkerModeFlow.value = valid
+        if (_nearbyMarkerModeFlow.isInitialized()) _nearbyMarkerModeFlow.value.value = valid
     }
 
     fun getLastDownloadedUpdateVersion(): String {
@@ -495,6 +541,12 @@ class AppPreferences(context: Context) {
         fun canControlIncomingRings(email: String?): Boolean {
             val clean = email?.trim()?.lowercase().orEmpty()
             return clean == VIP_MASTER_EMAIL || clean == CLAP_TO_RING_EMAIL
+        }
+
+        fun hasLoggedInUser(context: Context): Boolean {
+            return context.applicationContext
+                .getSharedPreferences("pinpulse_prefs", Context.MODE_PRIVATE)
+                .contains("current_user")
         }
     }
 

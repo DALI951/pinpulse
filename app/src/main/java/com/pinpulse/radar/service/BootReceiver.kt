@@ -12,6 +12,18 @@ import com.pinpulse.radar.model.AlertMessage
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
+
+        // Fast zero-allocation guard: if tracking service is already healthy in foreground,
+        // ignore frequent unlock/charger broadcasts so we don't wake Gson/GPS dozens of times/day.
+        if ((action == Intent.ACTION_USER_PRESENT ||
+                action == Intent.ACTION_POWER_CONNECTED ||
+                action == Intent.ACTION_POWER_DISCONNECTED) &&
+            LocationTrackingService.isRunning()
+        ) {
+            return
+        }
+
+        if (!AppPreferences.hasLoggedInUser(context)) return
         val prefs = AppPreferences(context)
         val currentUser = prefs.loadCurrentUser() ?: return
 

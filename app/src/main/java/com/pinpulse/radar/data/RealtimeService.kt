@@ -30,8 +30,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
+import org.eclipse.paho.client.mqttv3.MqttAsyncClient
 import org.eclipse.paho.client.mqttv3.MqttCallbackExtended
-import org.eclipse.paho.client.mqttv3.MqttClient
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions
 import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
@@ -62,7 +62,8 @@ class RealtimeService private constructor(private val context: Context) {
         )
         private const val PAHO_ACTION_TIMEOUT_MS = 6_000L
         private const val SUBSCRIBE_CHUNK_SIZE = 12
-        private const val STALE_SOCKET_THRESHOLD_MS = 5 * 60_000L
+        private const val STALE_SOCKET_THRESHOLD_MS = 10 * 60_000L
+        private const val REGISTRY_REPUBLISH_INTERVAL_MS = 6 * 3600_000L
         private const val PENDING_RING_TTL_MS = 45_000L
 
         @Volatile
@@ -98,7 +99,13 @@ class RealtimeService private constructor(private val context: Context) {
     private var wakeUntilRealtime: Long = 0L
 
     @Volatile
-    private var client: MqttClient? = null
+    private var client: MqttAsyncClient? = null
+
+    @Volatile
+    private var lastRegistryHash: String = ""
+
+    @Volatile
+    private var lastRegistryPublishedAtRealtime: Long = 0L
     // Desired extra dynamic subscriptions requested by callers (friends, groups, backup, etc.)
     private val desiredTopics = LinkedHashSet<String>()
     // Topics confirmed subscribed on the currently active MqttClient session
@@ -431,7 +438,7 @@ class RealtimeService private constructor(private val context: Context) {
         }
     }
 
-    private fun handleBrokenSocket(brokenClient: MqttClient, reason: String) {
+    private fun handleBrokenSocket(brokenClient: MqttAsyncClient, reason: String) {
         if (client !== brokenClient) return
         Log.w(TAG, "Detected broken MQTT socket ($reason) — closing and scheduling reconnect")
         synchronized(subscribedTopics) {
@@ -504,19 +511,21 @@ class RealtimeService private constructor(private val context: Context) {
 
             val attemptErrors = mutableListOf<String>()
             for (brokerUrl in BROKER_URLS) {
-                var newClient: MqttClient? = null
+                var newClient: MqttAsyncClient? = null
                 try {
                     val suffix = java.util.UUID.randomUUID().toString().replace("-", "").take(6)
                     val clientId = "pinpulse_${user.id}_$suffix"
-                    newClient = MqttClient(brokerUrl, clientId, MemoryPersistence()).apply {
-                        // CRITICAL: Bound all Paho synchronous calls (connect/subscribe/publish) so a half-open
-                        // socket can NEVER deadlock connectMutex indefinitely!
-                        timeToWait = PAHO_ACTION_TIMEOUT_MS
-                    }
+                    // Use Doze-compatible AndroidAlarmPingSender so pings survive deep sleep with ZERO permanent wakelock!
+                    newClient = MqttAsyncClient(
+                        brokerUrl,
+                        clientId,
+                        MemoryPersistence(),
+                        AndroidAlarmPingSender(context)
+                    )
                     newClient.setCallback(createMqttCallback(user, newClient))
 
                     val options = buildConnectOptions(user, brokerUrl)
-                    newClient.connect(options)
+                    newClient.connect(options).waitForCompletion(PAHO_ACTION_TIMEOUT_MS)
                     client = newClient
                     connectedUserId = user.id
                     connectedFriendCode = user.friendCode.trim()
@@ -566,7 +575,7 @@ class RealtimeService private constructor(private val context: Context) {
         }
     }
 
-    private fun closeClientSilently(target: MqttClient?) {
+    private fun closeClientSilently(target: MqttAsyncClient?) {
         if (target == null) return
         try {
             target.setCallback(null)
@@ -604,8 +613,9 @@ class RealtimeService private constructor(private val context: Context) {
             isAutomaticReconnect = false
             isCleanSession = true
             connectionTimeout = 6
-            // 120s keepalive cuts cellular/Wi-Fi radio tail-energy wakeups by 6x while staying under NAT timeouts
-            keepAliveInterval = 120
+            // 240s AlarmManager-backed keepalive: only 15 tiny 2-byte pings/hour (12x fewer wakeups than 20s)
+            // while keeping the socket alive through Android Doze for instant (<1s) incoming rings!
+            keepAliveInterval = 240
             maxInflight = 100
             if (brokerUrl.startsWith("ssl://") || brokerUrl.startsWith("wss://")) {
                 try {
@@ -617,7 +627,7 @@ class RealtimeService private constructor(private val context: Context) {
         }
     }
 
-    private fun createMqttCallback(user: User, ownerClient: MqttClient): MqttCallbackExtended {
+    private fun createMqttCallback(user: User, ownerClient: MqttAsyncClient): MqttCallbackExtended {
         return object : MqttCallbackExtended {
             override fun connectComplete(reconnect: Boolean, serverURI: String?) {
                 Log.d(TAG, "MQTT connectComplete to $serverURI (reconnect=$reconnect)")
@@ -724,7 +734,7 @@ class RealtimeService private constructor(private val context: Context) {
         return coreTopics
     }
 
-    private fun subscribeTopicsLocked(activeClient: MqttClient, topics: List<String>, qos: Int = 1): Boolean {
+    private fun subscribeTopicsLocked(activeClient: MqttAsyncClient, topics: List<String>, qos: Int = 1): Boolean {
         val clean = topics.map { it.trim() }.filter { it.isNotBlank() && !it.contains("\u0000") }.distinct()
         if (clean.isEmpty()) return true
         if (!activeClient.isConnected) {
@@ -740,7 +750,7 @@ class RealtimeService private constructor(private val context: Context) {
             }
             try {
                 val qosArray = IntArray(chunk.size) { qos }
-                activeClient.subscribe(chunk.toTypedArray(), qosArray)
+                activeClient.subscribe(chunk.toTypedArray(), qosArray).waitForCompletion(PAHO_ACTION_TIMEOUT_MS)
                 synchronized(subscribedTopics) {
                     subscribedTopics.addAll(chunk)
                 }
@@ -757,7 +767,7 @@ class RealtimeService private constructor(private val context: Context) {
                         return false
                     }
                     try {
-                        activeClient.subscribe(single, qos)
+                        activeClient.subscribe(single, qos).waitForCompletion(PAHO_ACTION_TIMEOUT_MS)
                         synchronized(subscribedTopics) {
                             subscribedTopics.add(single)
                         }
@@ -777,7 +787,7 @@ class RealtimeService private constructor(private val context: Context) {
         return subscribedAny && activeClient.isConnected
     }
 
-    private fun resubscribeUserChannelsLocked(activeClient: MqttClient, user: User): Boolean {
+    private fun resubscribeUserChannelsLocked(activeClient: MqttAsyncClient, user: User): Boolean {
         val allTopics = mutableListOf<String>()
         allTopics.addAll(buildCoreUserTopics(user))
         synchronized(desiredTopics) {
@@ -793,13 +803,42 @@ class RealtimeService private constructor(private val context: Context) {
             }
             return false
         }
-        publishUserRegistry(user)
+        publishUserRegistryIfNeeded(user)
         return true
+    }
+
+    private fun publishOnlineStatus(user: User) {
+        val onlinePayload = org.json.JSONObject().apply {
+            put("userId", user.id)
+            put("senderId", user.id)
+            put("name", user.displayName)
+            put("senderName", user.displayName)
+            put("status", "ONLINE")
+            put("type", "PHONE_ONLINE")
+            put("timestamp", System.currentTimeMillis())
+        }.toString()
+        publishRetained("pinpulse/v1/user/${user.id}/status", onlinePayload, qosLevel = 1)
+    }
+
+    private fun publishUserRegistryIfNeeded(user: User) {
+        val profileHash = "${user.id}|${user.displayName}|${user.friendCode}|${user.email}|${user.subscriptionPlan}|${user.accountStatus}|${user.statusMessage.orEmpty()}|${user.avatarBase64?.hashCode() ?: 0}"
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (profileHash == lastRegistryHash &&
+            lastRegistryPublishedAtRealtime > 0L &&
+            (nowElapsed - lastRegistryPublishedAtRealtime) < REGISTRY_REPUBLISH_INTERVAL_MS
+        ) {
+            // Reconnect after network handoff: skip uploading 4 copies of avatar/profile blob, only publish tiny ONLINE status!
+            publishOnlineStatus(user)
+            return
+        }
+        publishUserRegistry(user)
     }
 
     fun publishUserRegistry(user: User) {
         currentUser = user
         registerKnownUser(user)
+        lastRegistryHash = "${user.id}|${user.displayName}|${user.friendCode}|${user.email}|${user.subscriptionPlan}|${user.accountStatus}|${user.statusMessage.orEmpty()}|${user.avatarBase64?.hashCode() ?: 0}"
+        lastRegistryPublishedAtRealtime = SystemClock.elapsedRealtime()
         val emailTag = if (user.email.isNotBlank()) cleanEmail(user.email) else ""
         val codeUpper = user.friendCode.trim().uppercase()
         val registryPayload = gson.toJson(user)
@@ -818,16 +857,7 @@ class RealtimeService private constructor(private val context: Context) {
             publishRetained("pinpulse/v1/registry/email/$emailTag", registryPayload, qosLevel = 1)
         }
 
-        val onlinePayload = org.json.JSONObject().apply {
-            put("userId", user.id)
-            put("senderId", user.id)
-            put("name", user.displayName)
-            put("senderName", user.displayName)
-            put("status", "ONLINE")
-            put("type", "PHONE_ONLINE")
-            put("timestamp", System.currentTimeMillis())
-        }.toString()
-        publishRetained("pinpulse/v1/user/${user.id}/status", onlinePayload, qosLevel = 1)
+        publishOnlineStatus(user)
     }
 
     fun subscribeBatch(topics: List<String>, qos: Int = 1) {
@@ -883,7 +913,7 @@ class RealtimeService private constructor(private val context: Context) {
             connectMutex.withLock {
                 try {
                     if (client?.isConnected == true) {
-                        client?.unsubscribe(clean)
+                        client?.unsubscribe(clean)?.waitForCompletion(PAHO_ACTION_TIMEOUT_MS)
                     }
                 } catch (e: Throwable) {
                     Log.e(TAG, "Unsubscribe error: ${e.message}")
@@ -892,7 +922,7 @@ class RealtimeService private constructor(private val context: Context) {
         }
     }
 
-    private suspend fun ensureConnectedForPublish(waitForConnectMs: Long = 8_000L): MqttClient? {
+    private suspend fun ensureConnectedForPublish(waitForConnectMs: Long = 8_000L): MqttAsyncClient? {
         client?.takeIf { it.isConnected }?.let { return it }
         val u = currentUser ?: AppPreferences(context).loadCurrentUser() ?: return null
         ensureConnected(u, resetBackoff = false, allowWakeFromDoze = true)
@@ -911,7 +941,7 @@ class RealtimeService private constructor(private val context: Context) {
     }
 
     private fun publishDirectOnClient(
-        activeClient: MqttClient,
+        activeClient: MqttAsyncClient,
         topic: String,
         payload: String,
         retained: Boolean,
@@ -923,7 +953,7 @@ class RealtimeService private constructor(private val context: Context) {
                 qos = qosLevel
                 isRetained = retained
             }
-            activeClient.publish(topic, message)
+            activeClient.publish(topic, message).waitForCompletion(PAHO_ACTION_TIMEOUT_MS)
             true
         } catch (t: Throwable) {
             Log.e(TAG, "Publish error to $topic: ${t.message}")
